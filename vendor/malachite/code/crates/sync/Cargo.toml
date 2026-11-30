@@ -13,6 +13,7 @@ readme = "../../../README.md"
 all-features = true
 
 [dependencies]
+malachitebft-config = { workspace = true }
 malachitebft-core-types = { workspace = true }
 malachitebft-metrics = { workspace = true }
 malachitebft-peer = { workspace = true }
@@ -28,6 +29,10 @@ rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+malachitebft-peer = { workspace = true, features = ["rand"] }
+malachitebft-test = { workspace = true }
 
 [lints]
 workspace = true

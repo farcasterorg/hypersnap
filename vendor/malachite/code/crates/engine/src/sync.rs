@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use malachitebft_codec as codec;
+use malachitebft_config::FetchPolicy;
 use malachitebft_core_consensus::PeerId;
 use malachitebft_core_types::{CertificateError, CommitCertificate, Context, Height, Round};
 use malachitebft_sync::{self as sync, InboundRequestId, OutboundRequestId, Response};
@@ -117,6 +118,9 @@ impl<Ctx: Context> From<TimeoutElapsed<Timeout>> for Msg<Ctx> {
 pub struct Params {
     pub status_update_interval: Duration,
     pub request_timeout: Duration,
+    pub window: usize,
+    pub max_per_peer: usize,
+    pub fetch_policy: FetchPolicy,
 }
 
 impl Default for Params {
@@ -124,6 +128,9 @@ impl Default for Params {
         Self {
             status_update_interval: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
+            window: 0,
+            max_per_peer: 2,
+            fetch_policy: FetchPolicy::Fair,
         }
     }
 }
@@ -381,25 +388,61 @@ where
             }
 
             Msg::NetworkEvent(NetworkEvent::Response(request_id, peer, response)) => {
-                // Cancel the timer associated with the request for which we just received a response
-                state.timers.cancel(&Timeout::Request(request_id.clone()));
+                // Height-matching gate: only accept a response whose height matches
+                // the in-flight request it answers. On mismatch, drop the response with
+                // a warning and leave the pending request untouched until its own
+                // timeout fires.
+                let expected_height = state
+                    .inflight
+                    .get(&request_id)
+                    .map(|inflight| inflight.request.height());
+                let response_height = response.height();
 
-                match response {
-                    Response::ValueResponse(value_response) => {
-                        self.process_input(
-                            &myself,
-                            state,
-                            sync::Input::ValueResponse(request_id, peer, value_response),
-                        )
-                        .await?;
+                match (expected_height, response_height) {
+                    (Some(expected), received) if expected == received => {
+                        // Cancel the timer associated with the request for which we just received a response
+                        state.timers.cancel(&Timeout::Request(request_id.clone()));
+
+                        // Remove the in-flight entry for the matched request
+                        state.inflight.remove(&request_id);
+
+                        match response {
+                            Response::ValueResponse(mut value_response) => {
+                                // Attach the requested height: the sync actor clears
+                                // pending state keyed on this height.
+                                value_response.height = expected;
+                                self.process_input(
+                                    &myself,
+                                    state,
+                                    sync::Input::ValueResponse(request_id, peer, value_response),
+                                )
+                                .await?;
+                            }
+                            Response::VoteSetResponse(vote_set_response) => {
+                                self.process_input(
+                                    &myself,
+                                    state,
+                                    sync::Input::VoteSetResponse(
+                                        request_id,
+                                        peer,
+                                        vote_set_response,
+                                    ),
+                                )
+                                .await?;
+                            }
+                        }
                     }
-                    Response::VoteSetResponse(vote_set_response) => {
-                        self.process_input(
-                            &myself,
-                            state,
-                            sync::Input::VoteSetResponse(request_id, peer, vote_set_response),
-                        )
-                        .await?;
+                    (Some(expected), received) => {
+                        warn!(
+                            %request_id, %peer,
+                            expected_height = %expected,
+                            response_height = %received,
+                            "Dropping sync response for a different height than requested; \
+                             waiting for the request to time out"
+                        );
+                    }
+                    (None, _) => {
+                        debug!(%request_id, %peer, "Received response for unknown request; ignoring");
                     }
                 }
             }
@@ -499,7 +542,14 @@ where
         let rng = Box::new(rand::rngs::StdRng::from_entropy());
 
         Ok(State {
-            sync: sync::State::new(rng),
+            sync: sync::State::new(
+                rng,
+                sync::SyncParams {
+                    window: self.params.window,
+                    max_per_peer: self.params.max_per_peer,
+                    fetch_policy: self.params.fetch_policy,
+                },
+            ),
             timers: Timers::new(Box::new(myself.clone())),
             inflight: HashMap::new(),
             ticker,
