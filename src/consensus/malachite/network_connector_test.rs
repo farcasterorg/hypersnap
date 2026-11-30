@@ -731,7 +731,7 @@ async fn outbound_failure_cleanup_leaves_live_requests_working() {
     };
     let receipt_failed = send_request();
     let receipt_live = send_request();
-    let failed_id = tokio::time::timeout(Duration::from_secs(2), receipt_failed)
+    let _failed_id = tokio::time::timeout(Duration::from_secs(2), receipt_failed)
         .await
         .expect("connector did not acknowledge the failed request")
         .unwrap();
