@@ -494,6 +494,12 @@ where
 
                 match timeout {
                     Timeout::Request(request_id) => {
+                        // The network connector tracks the request until a
+                        // response arrives. Tell it we gave up, so it can drop
+                        // the pending entry and ignore any late response.
+                        self.gossip
+                            .cast(NetworkMsg::OutgoingRequestTimedOut(request_id.clone()))?;
+
                         if let Some(inflight) = state.inflight.remove(&request_id) {
                             self.process_input(
                                 &myself,
