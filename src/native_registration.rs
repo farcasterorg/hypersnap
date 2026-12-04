@@ -157,10 +157,12 @@ impl FidEncodingScope {
 
     /// Standalone admission/simulation uses the next height; nested execution
     /// keeps the exact height selected by proposal or block replay.
-    pub(crate) fn or_next(config: &Config, shard: u32, next_height: u64) -> Self {
+    /// Resolve that fallback lazily: reading the tip can decode a whole block,
+    /// and doing so for every nested account/message makes replay quadratic.
+    pub(crate) fn or_next(config: &Config, shard: u32, next_height: impl FnOnce() -> u64) -> Self {
         let enabled = NATIVE_FID_ENCODING
             .with(|mode| mode.get())
-            .unwrap_or_else(|| config.active(shard, next_height));
+            .unwrap_or_else(|| config.active(shard, next_height()));
         Self::enter(enabled)
     }
 }
@@ -284,10 +286,12 @@ fn precheck_with_difficulty(message: &proto::Message, minimum: u32) -> Result<()
     {
         return Err(invalid("registration message hash mismatch"));
     }
+    let falcon = message.signature_scheme == proto::SignatureScheme::Falcon512 as i32;
     if message.fid() != 0
-        || message.signature_scheme != proto::SignatureScheme::None as i32
-        || !message.signature.is_empty()
-        || !message.signer.is_empty()
+        || (!falcon
+            && (message.signature_scheme != proto::SignatureScheme::None as i32
+                || !message.signature.is_empty()
+                || !message.signer.is_empty()))
     {
         return Err(invalid(
             "native registration has fid 0 and custody authorization only",
@@ -318,6 +322,27 @@ fn precheck_with_difficulty(message: &proto::Message, minimum: u32) -> Result<()
         return Err(invalid(
             "registration proof of work does not meet its difficulty",
         ));
+    }
+    if falcon {
+        crate::post_quantum::envelope::canonical_data(message)
+            .map_err(|e| invalid(&e.to_string()))?;
+        if data.custody_migration_body.is_some() || data.custody_rotation_body.is_some() {
+            return Err(invalid("unexpected custody control body"));
+        }
+        let public = hypersnap_falcon::FalconPublicKey::from_bytes(&b.falcon_custody_key)
+            .map_err(|_| invalid("invalid Falcon custody key"))?;
+        if public.key_id()[12..] != custody || !b.custody_signature.is_empty() {
+            return Err(invalid("Falcon registration custody identifier mismatch"));
+        }
+        if !b.falcon_recovery_key.is_empty() {
+            hypersnap_falcon::FalconPublicKey::from_bytes(&b.falcon_recovery_key)
+                .map_err(|_| invalid("invalid Falcon recovery key"))?;
+            if b.falcon_recovery_key == b.falcon_custody_key {
+                return Err(invalid("custody and recovery keys must differ"));
+            }
+        }
+        return crate::post_quantum::envelope::verify_falcon(message, &b.falcon_custody_key)
+            .map_err(|e| invalid(&e.to_string()));
     }
     let typed: TypedData = serde_json::from_value(onboard_typed_data(
         &custody,
@@ -489,6 +514,13 @@ pub fn apply_record(
         .unwrap_or(FIRST_NATIVE_FID);
     txn.put(sequence_key(), current.max(next).to_be_bytes().to_vec());
     txn.put(account_key(record.fid), record.encode_to_vec());
+    if let Some(row) = crate::post_quantum::registry::native_custody_row(record)? {
+        crate::post_quantum::registry::import_row(
+            txn,
+            &row,
+            &crate::post_quantum::registry::trie_key(&row),
+        )?;
+    }
     txn.put(
         custody_key(&b.custody_address),
         record.fid.to_be_bytes().to_vec(),
@@ -504,6 +536,13 @@ pub fn event(
         r#type: proto::HubEventType::MergeMessage as i32,
         body: Some(proto::hub_event::Body::MergeMessageBody(
             proto::MergeMessageBody {
+                post_quantum_changes: crate::post_quantum::registry::native_custody_row(record)?
+                    .map(|row| proto::PostQuantumStateChange {
+                        before: None,
+                        after: Some(row),
+                    })
+                    .into_iter()
+                    .collect(),
                 message: record.registration.clone(),
                 deleted_messages: vec![],
                 native_registration: Some(record.clone()),
@@ -516,7 +555,15 @@ pub fn event(
 }
 pub fn trie_key(record: &proto::NativeRegistrationRecord) -> Vec<u8> {
     let mut key = TrieKey::for_message_type(record.fid, proto::MessageType::NativeOnboard as u8);
-    key.extend_from_slice(&crate::storage::util::blake3_20(&record.encode_to_vec()));
+    if record
+        .registration
+        .as_ref()
+        .is_some_and(|m| m.signature_scheme == proto::SignatureScheme::Falcon512 as i32)
+    {
+        key.extend_from_slice(blake3::hash(&record.encode_to_vec()).as_bytes());
+    } else {
+        key.extend_from_slice(&crate::storage::util::blake3_20(&record.encode_to_vec()));
+    }
     key
 }
 
@@ -626,6 +673,8 @@ mod tests {
             .sign_hash_sync(&typed.eip712_signing_hash().unwrap())
             .unwrap();
         let data = proto::MessageData {
+            custody_migration_body: None,
+            custody_rotation_body: None,
             r#type: proto::MessageType::NativeOnboard as i32,
             fid: 0,
             timestamp: FarcasterTime::current().to_u64() as u32,
@@ -633,6 +682,8 @@ mod tests {
             body: None,
             native_onboard_body: Some(
                 proto::HyperNativeOnboardBody {
+                    falcon_custody_key: vec![],
+                    falcon_recovery_key: vec![],
                     custody_address: address.to_vec(),
                     custody_signature: signature.as_bytes().to_vec(),
                     anchor_block_height: height,
@@ -698,11 +749,35 @@ mod tests {
             assert_eq!(make_fid_key(fid), 42u32.to_be_bytes());
             assert_eq!(crate::storage::store::account::fid_key_len(fid), 4);
             assert_eq!(TrieKey::for_fid(fid), TrieKey::for_fid(42));
-            let _nested = FidEncodingScope::or_next(&config(), 0, 10);
+            let _nested = FidEncodingScope::or_next(&config(), 0, || {
+                panic!("nested replay must not read the current tip")
+            });
             assert_eq!(make_fid_key(fid), 42u32.to_be_bytes());
         }
         assert_eq!(TrieKey::for_fid(fid), native_key);
         assert_eq!(make_fid_key(fid).len(), 12);
+    }
+
+    #[test]
+    fn standalone_fid_encoding_resolves_next_height_once() {
+        let mut schedule = config();
+        schedule.activation_heights.insert("0".into(), 10);
+        for (height, enabled) in [(9, false), (10, true)] {
+            let mut reads = 0;
+            {
+                let _scope = FidEncodingScope::or_next(&schedule, 0, || {
+                    reads += 1;
+                    height
+                });
+                assert_eq!(reads, 1);
+                assert_eq!(native_fid_encoding(), enabled);
+                let _nested = FidEncodingScope::or_next(&schedule, 0, || {
+                    panic!("nested replay must not read the current tip")
+                });
+                assert_eq!(native_fid_encoding(), enabled);
+            }
+            assert!(NATIVE_FID_ENCODING.with(|mode| mode.get()).is_none());
+        }
     }
 
     #[test]
@@ -1386,6 +1461,7 @@ mod tests {
         let (shard, _dir2) = crate::storage::store::test_helper::new_engine().await;
         let shard = shard.with_native_registration(config(), engine.stores().db.clone());
         let entry = proto::ShardTrieEntryWithMessage {
+            falcon_public_key: vec![],
             trie_key: trie_key(&record),
             trie_message: Some(
                 proto::shard_trie_entry_with_message::TrieMessage::NativeRegistration(
@@ -1406,6 +1482,7 @@ mod tests {
         let mut forged = record;
         forged.fid += 1;
         let wrong = proto::ShardTrieEntryWithMessage {
+            falcon_public_key: vec![],
             trie_message: Some(
                 proto::shard_trie_entry_with_message::TrieMessage::NativeRegistration(forged),
             ),

@@ -390,6 +390,8 @@ pub mod messages_factory {
 
         let msg_data = MessageData {
             native_onboard_body: None,
+            custody_migration_body: None,
+            custody_rotation_body: None,
             fid,
             r#type: msg_type as i32,
             timestamp,
@@ -1205,6 +1207,7 @@ pub mod hub_events_factory {
             r#type: proto::HubEventType::MergeMessage as i32,
             body: Some(proto::hub_event::Body::MergeMessageBody(
                 proto::MergeMessageBody {
+                    post_quantum_changes: vec![],
                     native_registration: None,
                     message: Some(message.clone()),
                     deleted_messages: vec![],

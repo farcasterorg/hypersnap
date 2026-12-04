@@ -363,7 +363,7 @@ pub fn verify_signed_key_request_metadata(
 /// mixed-binary nodes at the same engine version would then disagree on a KEY_ADD's validity.
 /// Message types with no merge path are therefore denied explicitly; admitting them is a
 /// deliberate, feature-gated decision for the increment that gives them semantics.
-fn validate_key_add_scopes(scopes: &[i32]) -> Result<(), ValidationError> {
+pub(crate) fn validate_key_add_scopes(scopes: &[i32]) -> Result<(), ValidationError> {
     if scopes.is_empty() {
         return Err(ValidationError::EmptyScopes);
     }
@@ -392,6 +392,8 @@ fn validate_key_add_scopes(scopes: &[i32]) -> Result<(), ValidationError> {
             // Custody-level operations a signer must never authorize, plus message types with no
             // merge path on any network.
             Ok(MessageType::NativeOnboard)
+            | Ok(MessageType::CustodyMigration)
+            | Ok(MessageType::CustodyRotation)
             | Ok(MessageType::None)
             | Ok(MessageType::KeyAdd)
             | Ok(MessageType::KeyRemove)
@@ -934,6 +936,8 @@ mod tests {
             MessageType::LendStorage,
         ];
         let denied = [
+            MessageType::CustodyMigration,
+            MessageType::CustodyRotation,
             MessageType::NativeOnboard,
             MessageType::None,
             MessageType::KeyAdd,

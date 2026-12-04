@@ -8,7 +8,6 @@ use crate::hyper::CAPABILITY_HYPER;
 use crate::mempool::mempool::{MempoolRequest, MempoolSource};
 use crate::network::mesh::diagnostics;
 use crate::network::mesh::metrics::GossipMetrics;
-use crate::network::mesh::view::peer_id_from_validator_key;
 use crate::proto::{
     gossip_message, read_node_message, ContactInfo, ContactInfoBody, FarcasterNetwork,
     GossipMessage, HyperEnvelope,
@@ -24,13 +23,14 @@ use informalsystems_malachitebft_core_types::{SignedProposal, SignedVote};
 use informalsystems_malachitebft_network::PeerId as MalachitePeerId;
 use informalsystems_malachitebft_network::{Channel, PeerIdExt};
 use informalsystems_malachitebft_sync::{self as sync};
+#[cfg(test)]
 use libp2p::identity::ed25519::Keypair;
 use libp2p::request_response::{self, InboundRequestId, OutboundRequestId};
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::{
-    gossipsub, identify, kad, noise, swarm::NetworkBehaviour, swarm::SwarmEvent, tcp, yamux,
-    Multiaddr, PeerId, Swarm,
+    gossipsub, identify, kad, swarm::NetworkBehaviour, swarm::SwarmEvent, tcp, yamux, Multiaddr,
+    PeerId, Swarm,
 };
 use libp2p_connection_limits::ConnectionLimits;
 use parking_lot::Mutex;
@@ -62,6 +62,12 @@ pub(crate) const ALL_TOPICS: [&str; 12] = snapchain_proto::topics::TRANSITION_TO
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Explicit transport cutover; defaults off until the rollout is scheduled.
+    #[serde(default)]
+    pub post_quantum: bool,
+    /// QUIC TLS signature negotiation; independent of the peer identity cutover.
+    #[serde(default)]
+    pub tls_handshake: libp2p_tls::HandshakePolicy,
     // The address to listen on. (eg address="/ip4/0.0.0.0/udp/3382/quic-v1")
     pub address: String,
     // What address to announce to peers. Useful if behind NAT or public IP is different.
@@ -97,6 +103,8 @@ impl Default for Config {
             DEFAULT_GOSSIP_HOST, DEFAULT_GOSSIP_PORT
         );
         Config {
+            post_quantum: false,
+            tls_handshake: libp2p_tls::HandshakePolicy::Legacy,
             address: address.clone(),
             announce_address: "".to_string(),
             announce_rpc_address: "".to_string(),
@@ -412,7 +420,7 @@ impl SnapchainGossip {
     }
 
     pub async fn create(
-        keypair: Keypair,
+        keypair: impl Into<libp2p::identity::Keypair>,
         config: &Config,
         system_tx: Option<Sender<SystemMessage>>,
         read_node: bool,
@@ -423,14 +431,24 @@ impl SnapchainGossip {
         let topic_schedule =
             super::topic_schedule::Schedule::new(&config.topic_cutovers, fc_network)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair.clone().into())
+        let keypair = keypair.into();
+        if config.post_quantum != (keypair.key_type() == libp2p::identity::KeyType::Falcon) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gossip.post_quantum must match the configured identity key type",
+            )
+            .into());
+        }
+        let quic_config =
+            libp2p::quic::Config::new(&keypair).with_tls_policy(config.tls_handshake)?;
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                hypersnap_p2p::SecurityConfig::new,
                 yamux::Config::default,
             )?
-            .with_quic()
+            .with_quic_config(|_| quic_config)
             .with_dns()?
             .with_behaviour(|key| {
                 let message_id_fn = |message: &gossipsub::Message| match message.topic.as_str() {
@@ -724,6 +742,10 @@ impl SnapchainGossip {
     /// Set the validator `PeerId`s allowed to query the mesh-diagnostics
     /// behaviour. Call once at startup (from the configured validator set);
     /// until set, the responder is fail-closed and answers no one.
+    pub fn set_consensus_validator_sets(&mut self, config: &crate::consensus::consensus::Config) {
+        self.proposal_recovery.configure(config);
+    }
+
     pub fn set_validator_peers(&mut self, peers: HashSet<PeerId>) {
         self.validator_peers = peers;
     }
@@ -1688,9 +1710,8 @@ impl SnapchainGossip {
                     height, peer_id
                 );
                 // Gossipsub runs in strict mode, so `source` is the signature-checked author.
-                // A validator's gossip identity is its consensus key, so this checks that the
-                // named proposer published this proposal.
-                let proposer = peer_id_from_validator_key(&full_proposal.proposer_address().0);
+                // Resolve the stable proposer address through the height's key binding.
+                let proposer = self.proposal_recovery.proposer_peer(&full_proposal);
                 let Some(author) = source.filter(|author| proposer == Some(*author)) else {
                     warn!(
                         peer_id = peer_id.to_string(),
@@ -2159,6 +2180,88 @@ impl SnapchainGossip {
 mod discovery_tests {
     use super::*;
     use crate::storage::store::test_helper::statsd_client;
+
+    #[tokio::test]
+    async fn falcon_gossip_resolves_the_proposer_through_the_validator_binding() {
+        use crate::consensus::consensus::{Config as ConsensusConfig, ValidatorSetConfig};
+        let config = Config {
+            post_quantum: true,
+            tls_handshake: libp2p_tls::HandshakePolicy::Falcon,
+            address: "/ip4/127.0.0.1/tcp/0".into(),
+            ..Default::default()
+        };
+        let network = libp2p::identity::Keypair::generate_falcon();
+        let peer = network.public().to_peer_id();
+        let legacy = Keypair::generate();
+        let legacy_peer = libp2p::identity::PublicKey::from(legacy.public()).to_peer_id();
+        let binding = format!(
+            "{}:{}",
+            hex::encode(legacy.public().to_bytes()),
+            hex::encode(network.public().try_into_falcon().unwrap().to_bytes())
+        );
+        let mut gossip = SnapchainGossip::create(
+            network,
+            &config,
+            None,
+            false,
+            FarcasterNetwork::Devnet,
+            statsd_client(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let validators = ConsensusConfig::default().with(
+            vec![1],
+            vec![ValidatorSetConfig {
+                effective_at: 0,
+                shard_ids: vec![0, 1],
+                validator_public_keys: vec![binding],
+            }],
+        );
+        gossip.set_consensus_validator_sets(&validators);
+        let height = crate::core::types::Height::new(1, 100);
+        let message = proto::GossipMessage {
+            gossip_message: Some(gossip_message::GossipMessage::FullProposal(
+                proto::FullProposal {
+                    height: Some(height),
+                    round: 0,
+                    proposer: legacy.public().to_bytes().to_vec(),
+                    proposed_value: Some(proto::full_proposal::ProposedValue::Shard(
+                        proto::ShardChunk {
+                            hash: vec![1; 32],
+                            header: Some(proto::ShardHeader {
+                                height: Some(height),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                },
+            )),
+        }
+        .encode_to_vec();
+        assert!(gossip
+            .map_gossip_bytes_to_system_message(peer, Some(legacy_peer), message.clone())
+            .is_none());
+        assert!(gossip
+            .map_gossip_bytes_to_system_message(peer, Some(PeerId::random()), message.clone())
+            .is_none());
+        assert!(matches!(
+            gossip.map_gossip_bytes_to_system_message(peer, Some(peer), message),
+            Some(SystemMessage::MalachiteNetwork(_, _))
+        ));
+        assert!(SnapchainGossip::create(
+            Keypair::generate(),
+            &config,
+            None,
+            false,
+            FarcasterNetwork::Devnet,
+            statsd_client(),
+            vec![]
+        )
+        .await
+        .is_err());
+    }
     #[tokio::test]
     async fn discovery_contact_authentication_and_network_checks() {
         let mut cfg = Config::default()

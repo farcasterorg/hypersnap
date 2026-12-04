@@ -11,6 +11,17 @@ pub struct Participation {
 }
 
 impl Participation {
+    pub(crate) fn proposal_signer(
+        &self,
+        proposal: &crate::core::types::Proposal,
+        signature: &crate::core::types::Signature,
+    ) -> Option<libp2p::PeerId> {
+        crate::network::proposal_recovery::proposal_signer_in_set(
+            proposal,
+            signature,
+            Some(&self.validator_sets),
+        )
+    }
     pub fn new(address: Address, validator_sets: StoredValidatorSets, next_height: u64) -> Self {
         Self {
             address,

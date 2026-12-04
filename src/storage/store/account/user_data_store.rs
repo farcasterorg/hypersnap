@@ -12,8 +12,7 @@ use crate::hyper::StateContext;
 use crate::{
     core::error::HubError,
     proto::{
-        UserNameProof, {HubEvent, HubEventType, MergeUserNameProofBody},
-        {SignatureScheme, UserDataBody},
+        UserDataBody, UserNameProof, {HubEvent, HubEventType, MergeUserNameProofBody},
     },
     storage::util::bytes_compare,
 };
@@ -59,7 +58,7 @@ impl StoreDef for UserDataStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::UserDataAdd as i32
             && data.body.is_some()
     }

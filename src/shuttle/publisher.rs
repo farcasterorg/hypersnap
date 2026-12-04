@@ -3,7 +3,7 @@ use super::{
     Error,
 };
 use futures::StreamExt;
-use libp2p::{gossipsub, noise, swarm::SwarmEvent, tcp, yamux, Swarm};
+use libp2p::{gossipsub, swarm::SwarmEvent, tcp, yamux, Swarm};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
@@ -40,7 +40,15 @@ pub fn create(
     ),
     Error,
 > {
-    let mut swarm = build_swarm(identity)?;
+    if (side == Side::Snapchain
+        && (config.post_quantum || config.tls_handshake != libp2p_tls::HandshakePolicy::Legacy))
+        || config.post_quantum != (identity.key_type() == libp2p::identity::KeyType::Falcon)
+    {
+        return Err(
+            "shuttle transport identity does not match the destination configuration".into(),
+        );
+    }
+    let mut swarm = build_swarm(identity, config.tls_handshake)?;
     swarm.listen_on(config.listen.parse()?)?;
     let topic = gossipsub::IdentTopic::new(side.topic());
     swarm.behaviour_mut().subscribe(&topic)?;
@@ -61,15 +69,19 @@ pub fn create(
     info!(network=side.name(), peer_id=%swarm.local_peer_id(), topic=side.topic(), "Shuttle publisher started");
     Ok((Publisher { tx }, run(side, swarm, peers, rx)))
 }
-fn build_swarm(identity: libp2p::identity::Keypair) -> Result<Swarm<gossipsub::Behaviour>, Error> {
+fn build_swarm(
+    identity: libp2p::identity::Keypair,
+    policy: libp2p_tls::HandshakePolicy,
+) -> Result<Swarm<gossipsub::Behaviour>, Error> {
+    let quic_config = libp2p::quic::Config::new(&identity).with_tls_policy(policy)?;
     let swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            hypersnap_p2p::SecurityConfig::new,
             yamux::Config::default,
         )?
-        .with_quic()
+        .with_quic_config(|_| quic_config)
         .with_dns()?
         .with_behaviour(|key| -> Result<gossipsub::Behaviour, Error> {
             let config = gossipsub::ConfigBuilder::default()
@@ -138,13 +150,124 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
-    async fn publisher_waits_for_subscribers_and_delivers_on_both_wire_topics() {
-        for topic in ["mempool", snapchain_proto::topics::MEMPOOL] {
-            let mut receiver = build_swarm(libp2p::identity::Keypair::generate_ed25519()).unwrap();
-            receiver
+    async fn quic_falcon_policy_rejects_ecdsa_in_both_directions() {
+        use libp2p_tls::HandshakePolicy::{Falcon, Legacy};
+
+        for (client_policy, server_policy) in [(Falcon, Legacy), (Legacy, Falcon)] {
+            let mut server =
+                build_swarm(libp2p::identity::Keypair::generate_falcon(), server_policy).unwrap();
+            server
                 .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
                 .unwrap();
+            let address = loop {
+                if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+                    break address.with(libp2p::multiaddr::Protocol::P2p(*server.local_peer_id()));
+                }
+            };
+            let mut client =
+                build_swarm(libp2p::identity::Keypair::generate_falcon(), client_policy).unwrap();
+            client.dial(address).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        event = client.select_next_some() => match event {
+                            SwarmEvent::ConnectionEstablished { .. } => panic!("incompatible policies connected: {client_policy:?} -> {server_policy:?}"),
+                            SwarmEvent::OutgoingConnectionError { .. } => break,
+                            _ => {},
+                        },
+                        event = server.select_next_some() => {
+                            assert!(!matches!(event, SwarmEvent::ConnectionEstablished { .. }),
+                                "incompatible policies connected: {client_policy:?} -> {server_policy:?}");
+                        },
+                    }
+                }
+            })
+            .await
+            .expect("incompatible TLS policies must fail the QUIC connection");
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_waits_for_subscribers_and_delivers_on_both_wire_topics() {
+        use libp2p_tls::HandshakePolicy::{Compatible, Falcon, Legacy};
+        for (topic, post_quantum, transport, tls_handshake, receiver_policy) in [
+            ("mempool", false, "udp/0/quic-v1", Legacy, Legacy),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                false,
+                "udp/0/quic-v1",
+                Compatible,
+                Legacy,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                false,
+                "udp/0/quic-v1",
+                Legacy,
+                Compatible,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Legacy,
+                Compatible,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Compatible,
+                Legacy,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Compatible,
+                Compatible,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Falcon,
+                Falcon,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Compatible,
+                Falcon,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "udp/0/quic-v1",
+                Falcon,
+                Compatible,
+            ),
+            (
+                snapchain_proto::topics::MEMPOOL,
+                true,
+                "tcp/0",
+                Falcon,
+                Falcon,
+            ),
+        ] {
+            let keypair = || {
+                if post_quantum {
+                    libp2p::identity::Keypair::generate_falcon()
+                } else {
+                    libp2p::identity::Keypair::generate_ed25519()
+                }
+            };
+            let listen = format!("/ip4/127.0.0.1/{transport}");
+            let mut receiver = build_swarm(keypair(), receiver_policy).unwrap();
+            receiver.listen_on(listen.parse().unwrap()).unwrap();
             let address = loop {
                 if let SwarmEvent::NewListenAddr { address, .. } = receiver.select_next_some().await
                 {
@@ -152,6 +275,8 @@ mod tests {
                 }
             };
             let config = Network {
+                post_quantum,
+                tls_handshake,
                 rpc: "http://localhost:3383".into(),
                 rpc_fallbacks: vec![],
                 peers: vec![if topic == snapchain_proto::topics::MEMPOOL {
@@ -161,14 +286,20 @@ mod tests {
                 } else {
                     address.to_string()
                 }],
-                listen: "/ip4/127.0.0.1/udp/0/quic-v1".into(),
+                listen,
                 start_blocks: Default::default(),
                 message_types: vec![1],
             };
+            let identity = keypair();
+            let expected_author = identity.public().to_peer_id();
             let (publisher, task) = create(
-                Side::Hypersnap,
+                if topic == "mempool" {
+                    Side::Snapchain
+                } else {
+                    Side::Hypersnap
+                },
                 &config,
-                libp2p::identity::Keypair::generate_ed25519(),
+                identity,
             )
             .unwrap();
             let sender = tokio::spawn(task);
@@ -211,6 +342,7 @@ mod tests {
                 .unwrap();
             assert_eq!(actual.topic.as_str(), topic);
             assert_eq!(actual.data, bytes);
+            assert_eq!(actual.source, Some(expected_author));
             sender.abort();
             let _ = sender.await;
         }

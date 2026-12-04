@@ -2,7 +2,9 @@
 
 This selectively ports `pow`'s native registration: custody-authorized proof of
 work, validator-assigned FIDs beginning at `4294967296` (`2^32`), and a
-native custody registry. Existing gasless `KEY_ADD` / `KEY_REMOVE` messages manage
+native custody registry. The unscheduled [Falcon upgrade](falcon-upgrade.md) adds
+Falcon custody, recovery and rotation; this guide describes the existing
+classical registration path. Existing gasless `KEY_ADD` / `KEY_REMOVE` messages manage
 account signers. No IdRegistry transaction is required for a native account.
 
 The port includes no token, staking, reward, fee-market, Falcon, or validator-election

@@ -10,7 +10,7 @@ use crate::core::channel_uri::{channel_id_for_follow_target, ChannelRegistrar};
 use crate::hyper::StateContext;
 use crate::storage::store::account::ChannelPage;
 use crate::storage::store::account::CHANNEL_ID_LENGTH;
-use crate::{core::error::HubError, proto::SignatureScheme, storage::store::account::StoreOptions};
+use crate::{core::error::HubError, storage::store::account::StoreOptions};
 use crate::{proto::message_data::Body, storage::db::PageOptions};
 use crate::{
     proto::MessageData,
@@ -89,7 +89,7 @@ impl StoreDef for ReactionStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::ReactionAdd as i32
             && data.body.is_some()
     }
@@ -100,7 +100,7 @@ impl StoreDef for ReactionStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::ReactionRemove as i32
             && data.body.is_some()
     }

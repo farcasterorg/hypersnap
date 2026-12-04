@@ -291,11 +291,18 @@ where
                     // A re-proposal carries a POL round, not the actual votes.
                     // Timeout recovery asks for the current round, which cannot
                     // supply the older proof lost when a validator restarted.
-                    let signer = crate::network::proposal_recovery::proposal_signer(
-                        proposal,
-                        &signed.signature,
-                    )
-                    .map(|peer| MalachitePeerId::from_libp2p(&peer));
+                    let signer = participation
+                        .as_ref()
+                        .map_or_else(
+                            || {
+                                crate::network::proposal_recovery::proposal_signer(
+                                    proposal,
+                                    &signed.signature,
+                                )
+                            },
+                            |p| p.proposal_signer(proposal, &signed.signature),
+                        )
+                        .map(|peer| MalachitePeerId::from_libp2p(&peer));
                     let allowed = signer.is_some_and(|peer| {
                         sync_peers
                             .as_ref()

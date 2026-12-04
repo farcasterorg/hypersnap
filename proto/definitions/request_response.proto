@@ -513,8 +513,8 @@ enum SignerSource {
 // the underlying source (on-chain signer event vs. gasless KEY_ADD record).
 message Signer {
   SignerSource source = 1;
-  bytes key = 2;          // 32-byte Ed25519 public key
-  uint32 key_type = 3;    // 1 = Ed25519
+  bytes key = 2;          // Ed25519 public key (type 1) or Falcon key ID (type 2)
+  uint32 key_type = 3;    // 1 = Ed25519 / paired signer; 2 = Falcon-only
   uint64 fid = 4;
 
   // Common metadata. All timestamps are Unix epoch seconds regardless of
@@ -535,6 +535,8 @@ message Signer {
   // On-chain–only payload — original event for callers that need raw fields
   // (block_hash, transaction_hash, log_index, metadata bytes, etc.).
   optional OnChainEvent onchain_event = 12;
+  bytes falcon_public_key = 13; // 897 bytes; nonempty for either Falcon scheme
+  optional uint32 last_remove_nonce = 14; // per-key self-revocation nonce
 }
 
 message SignerResponse {
@@ -553,6 +555,7 @@ message SignersByFidResponse {
   uint32 gasless_signer_limit = 4;
   uint32 current_user_nonce = 5;
   map<uint64, uint32> requester_fid_nonces = 6;
+  optional FalconCustodyRecord falcon_custody = 7;
 }
 
 message SignersByFidRequest {

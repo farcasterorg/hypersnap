@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     core::error::HubError,
-    proto::SignatureScheme,
     storage::{
         constants::RootPrefix,
         store::account::{make_fid_key, read_fid_key, TRUE_VALUE, TS_HASH_LENGTH},
@@ -56,7 +55,7 @@ impl StoreDef for StorageLendStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::LendStorage as i32
             && data.body.is_some()
     }

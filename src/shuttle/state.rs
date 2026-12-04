@@ -49,7 +49,30 @@ impl State {
         self.db.put(&Self::seen_key(side, hash), &[1])?;
         Ok(())
     }
-    pub fn identity(&self, side: Side) -> Result<libp2p::identity::Keypair, Error> {
+    pub fn identity(
+        &self,
+        side: Side,
+        post_quantum: bool,
+    ) -> Result<libp2p::identity::Keypair, Error> {
+        if post_quantum {
+            if side != Side::Hypersnap {
+                return Err("Falcon transport is only supported on the Hypersnap side".into());
+            }
+            // A separate slot preserves the legacy identity across a transport cutover.
+            let key = [4, side as u8];
+            let identity = match self.db.get(&key)? {
+                Some(bytes) => libp2p::identity::Keypair::from_protobuf_encoding(&bytes)?,
+                None => {
+                    let identity = libp2p::identity::Keypair::generate_falcon();
+                    self.db.put(&key, &identity.to_protobuf_encoding()?)?;
+                    identity
+                }
+            };
+            if identity.key_type() != libp2p::identity::KeyType::Falcon {
+                return Err("stored Hypersnap transport identity is not Falcon".into());
+            }
+            return Ok(identity);
+        }
         let key = [3, side as u8];
         let secret = match self.db.get(&key)? {
             Some(bytes) => bytes,
@@ -73,8 +96,11 @@ mod tests {
         let identity;
         {
             let state = State::open(dir.path(), 1).unwrap();
-            identity = state.identity(Side::Hypersnap).unwrap().public();
-            assert_ne!(identity, state.identity(Side::Snapchain).unwrap().public());
+            identity = state.identity(Side::Hypersnap, false).unwrap().public();
+            assert_ne!(
+                identity,
+                state.identity(Side::Snapchain, false).unwrap().public()
+            );
             state
                 .save(
                     Side::Hypersnap,
@@ -89,7 +115,10 @@ mod tests {
         }
         {
             let state = State::open(dir.path(), 1).unwrap();
-            assert_eq!(state.identity(Side::Hypersnap).unwrap().public(), identity);
+            assert_eq!(
+                state.identity(Side::Hypersnap, false).unwrap().public(),
+                identity
+            );
             let cursor = state.cursor(Side::Hypersnap, 2).unwrap().unwrap();
             assert_eq!(cursor.next, 1234);
             assert_eq!(cursor.hash, vec![42]);
@@ -98,5 +127,33 @@ mod tests {
             assert!(!state.seen(Side::Hypersnap, &[10; 20]).unwrap());
         }
         assert!(State::open(dir.path(), 2).is_err());
+    }
+
+    #[test]
+    fn falcon_cutover_preserves_both_network_identities_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (legacy, falcon, snapchain);
+        {
+            let state = State::open(dir.path(), 1).unwrap();
+            legacy = state.identity(Side::Hypersnap, false).unwrap().public();
+            snapchain = state.identity(Side::Snapchain, false).unwrap().public();
+            falcon = state.identity(Side::Hypersnap, true).unwrap().public();
+            assert_eq!(falcon.key_type(), libp2p::identity::KeyType::Falcon);
+            assert_ne!(falcon.to_peer_id(), legacy.to_peer_id());
+            assert!(state.identity(Side::Snapchain, true).is_err());
+        }
+        let state = State::open(dir.path(), 1).unwrap();
+        assert_eq!(
+            state.identity(Side::Hypersnap, true).unwrap().public(),
+            falcon
+        );
+        assert_eq!(
+            state.identity(Side::Hypersnap, false).unwrap().public(),
+            legacy
+        );
+        assert_eq!(
+            state.identity(Side::Snapchain, false).unwrap().public(),
+            snapchain
+        );
     }
 }

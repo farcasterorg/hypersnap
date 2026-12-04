@@ -40,6 +40,7 @@ message MergeMessageBody {
   Message message = 1;
   repeated Message deleted_messages = 2;
   NativeRegistrationRecord native_registration = 3;
+  repeated PostQuantumStateChange post_quantum_changes = 4;
 }
 
 message MergeFailureBody {

@@ -3,7 +3,7 @@ use crate::proto::FarcasterNetwork;
 use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
-const LATEST_PROTOCOL_VERSION: u32 = 13;
+const LATEST_PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, EnumIter)]
 pub enum EngineVersion {
@@ -32,9 +32,12 @@ pub enum EngineVersion {
     V22 = 22,
     V23 = 23,
     V24 = 24,
+    // Deliberately unscheduled on every network; activation blocks are undecided.
+    V25 = 25,
 }
 
 pub enum ProtocolFeature {
+    PostQuantumSignatures,
     SignerRevokeBug,
     FarcasterPro,
     Basenames,
@@ -332,6 +335,7 @@ impl EngineVersion {
 
     pub fn is_enabled(&self, feature: ProtocolFeature) -> bool {
         match feature {
+            ProtocolFeature::PostQuantumSignatures => self >= &EngineVersion::V25,
             ProtocolFeature::SignerRevokeBug => {
                 // This was a bug that was only active for a short time
                 self == &EngineVersion::V1 || self == &EngineVersion::V3
@@ -501,7 +505,8 @@ impl EngineVersion {
             | EngineVersion::V21
             | EngineVersion::V22
             | EngineVersion::V23
-            | EngineVersion::V24 => LATEST_PROTOCOL_VERSION,
+            | EngineVersion::V24 => 13,
+            EngineVersion::V25 => LATEST_PROTOCOL_VERSION,
         }
     }
 
@@ -623,19 +628,19 @@ mod version_test {
 
     #[test]
     fn test_version_for_devnet_with_current_schedule() {
-        // Devnet always has the latest version
+        // The Falcon version is deliberately unscheduled, including on devnet.
         assert_eq!(ENGINE_VERSION_SCHEDULE_DEVNET.len(), 1);
 
         let time = FarcasterTime::new(0);
         assert_eq!(
             EngineVersion::version_for(&time, FarcasterNetwork::Devnet),
-            EngineVersion::latest()
+            EngineVersion::V24
         );
 
         let time = FarcasterTime::current();
         assert_eq!(
             EngineVersion::version_for(&time, FarcasterNetwork::Devnet),
-            EngineVersion::latest()
+            EngineVersion::V24
         );
     }
 
@@ -1330,10 +1335,10 @@ mod version_test {
 
     #[test]
     fn test_latest() {
-        assert_eq!(EngineVersion::latest(), EngineVersion::V24);
+        assert_eq!(EngineVersion::latest(), EngineVersion::V25);
         assert_eq!(
             EngineVersion::version_for(&FarcasterTime::current(), FarcasterNetwork::Devnet),
-            EngineVersion::latest()
+            EngineVersion::V24 // V25 exists but has no activation schedule yet.
         );
         assert_eq!(
             EngineVersion::latest().protocol_version(),

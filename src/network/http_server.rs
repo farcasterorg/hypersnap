@@ -126,6 +126,17 @@ pub struct Message {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MessageData {
+    #[serde(
+        rename = "custodyMigrationBody",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custody_migration_body: Option<serde_json::Value>,
+    #[serde(
+        rename = "custodyRotationBody",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custody_rotation_body: Option<serde_json::Value>,
+
     #[serde(rename = "type")]
     pub message_type: String,
     #[serde(with = "crate::native_registration::serde_fid")]
@@ -1324,6 +1335,19 @@ pub enum SignerSource {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HttpSigner {
+    #[serde(
+        default,
+        rename = "falconPublicKey",
+        with = "serdehex",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub falcon_public_key: Vec<u8>,
+    #[serde(
+        default,
+        rename = "lastRemoveNonce",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_remove_nonce: Option<u32>,
     pub source: SignerSource,
     #[serde(with = "serdehex")]
     pub key: Vec<u8>,
@@ -1360,6 +1384,12 @@ pub struct HttpSignerResponse {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HttpSignersByFidResponse {
+    #[serde(
+        default,
+        rename = "falconCustody",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub falcon_custody: Option<serde_json::Value>,
     pub signers: Vec<HttpSigner>,
     #[serde(rename = "nextPageToken", skip_serializing_if = "Option::is_none")]
     pub next_page_token: Option<String>,
@@ -2851,6 +2881,8 @@ fn map_proto_signer_to_json_signer(
     };
 
     Ok(HttpSigner {
+        falcon_public_key: proto_signer.falcon_public_key,
+        last_remove_nonce: proto_signer.last_remove_nonce,
         source: match proto_signer.source {
             1 => SignerSource::SIGNER_SOURCE_ONCHAIN,
             2 => SignerSource::SIGNER_SOURCE_OFFCHAIN,
@@ -3046,12 +3078,41 @@ fn map_proto_message_data_without_body(
         channel_pin_body: None,
         channel_moderate_body: None,
         native_onboard_body: None,
+        custody_migration_body: None,
+        custody_rotation_body: None,
     })
 }
 
 fn map_proto_message_data_to_json_message_data(
     message_data: proto::MessageData,
 ) -> Result<MessageData, ErrorResponse> {
+    if crate::post_quantum::is_control(message_data.r#type()) {
+        use prost::Message as _;
+        let mut result = map_proto_message_data_without_body(
+            message_data.r#type,
+            message_data.fid,
+            message_data.timestamp,
+            message_data.network,
+        )?;
+        let bad = |e: prost::DecodeError| ErrorResponse {
+            error: e.to_string(),
+            error_detail: None,
+            status: None,
+        };
+        if let Some(bytes) = &message_data.custody_migration_body {
+            let body = proto::CustodyMigrationBody::decode(bytes.as_slice()).map_err(bad)?;
+            result.custody_migration_body = Some(
+                serde_json::json!({"version":body.version,"falconCustodyKey":hex::encode(body.falcon_custody_key),"falconRecoveryKey":hex::encode(body.falcon_recovery_key),"eip712Signature":hex::encode(body.eip712_signature),"nonce":body.nonce,"deadline":body.deadline}),
+            );
+        }
+        if let Some(bytes) = &message_data.custody_rotation_body {
+            let body = proto::CustodyRotationBody::decode(bytes.as_slice()).map_err(bad)?;
+            result.custody_rotation_body = Some(
+                serde_json::json!({"version":body.version,"newFalconCustodyKey":hex::encode(body.new_falcon_custody_key),"newFalconRecoveryKey":hex::encode(body.new_falcon_recovery_key),"newKeySignature":hex::encode(body.new_key_signature),"nonce":body.nonce,"deadline":body.deadline}),
+            );
+        }
+        return Ok(result);
+    }
     if message_data.r#type == proto::MessageType::NativeOnboard as i32 {
         let message = proto::Message {
             data: Some(message_data.clone()),
@@ -3075,7 +3136,7 @@ fn map_proto_message_data_to_json_message_data(
             None => None,
         };
         result.native_onboard_body = Some(
-            serde_json::json!({"custodyAddress":format!("0x{}",hex::encode(body.custody_address)),"custodySignature":format!("0x{}",hex::encode(body.custody_signature)),"anchorBlockHeight":body.anchor_block_height,"anchorBlockHash":format!("0x{}",hex::encode(body.anchor_block_hash)),"pow":pow}),
+            serde_json::json!({"falconCustodyKey":hex::encode(body.falcon_custody_key),"falconRecoveryKey":hex::encode(body.falcon_recovery_key),"custodyAddress":format!("0x{}",hex::encode(body.custody_address)),"custodySignature":format!("0x{}",hex::encode(body.custody_signature)),"anchorBlockHeight":body.anchor_block_height,"anchorBlockHash":format!("0x{}",hex::encode(body.anchor_block_hash)),"pow":pow}),
         );
         return Ok(result);
     }
@@ -3119,6 +3180,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             })
         }
         Some(Body::CastRemoveBody(cast_remove_body)) => Ok(MessageData {
@@ -3160,6 +3223,8 @@ fn map_proto_message_data_to_json_message_data(
             channel_pin_body: None,
             channel_moderate_body: None,
             native_onboard_body: None,
+            custody_migration_body: None,
+            custody_rotation_body: None,
         }),
         Some(Body::FrameActionBody(frame_action_body)) => {
             return Ok(MessageData {
@@ -3210,6 +3275,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::LinkBody(link_body)) => {
@@ -3251,6 +3318,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::LinkCompactStateBody(link_compact_state_body)) => {
@@ -3293,6 +3362,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::ReactionBody(reaction_body)) => {
@@ -3334,6 +3405,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::UserDataBody(user_data_body)) => {
@@ -3375,6 +3448,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::UsernameProofBody(username_proof_body)) => {
@@ -3417,6 +3492,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::VerificationAddAddressBody(verification_add_address_body)) => {
@@ -3460,6 +3537,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::VerificationRemoveBody(verification_remove_body)) => {
@@ -3503,6 +3582,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::LendStorageBody(lend_storage_body)) => {
@@ -3544,6 +3625,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::KeyAddBody(key_add_body)) => {
@@ -3585,6 +3668,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::KeyRemoveBody(key_remove_body)) => {
@@ -3626,6 +3711,8 @@ fn map_proto_message_data_to_json_message_data(
                 channel_pin_body: None,
                 channel_moderate_body: None,
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
             });
         }
         Some(Body::ChannelUpdateBody(body)) => {
@@ -4985,6 +5072,10 @@ where
             .map(map_proto_signer_to_json_signer)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(HttpSignersByFidResponse {
+            falcon_custody: inner.falcon_custody.map(|c|serde_json::json!({
+                "custodyKey":hex::encode(c.custody_key), "recoveryKey":hex::encode(c.recovery_key),
+                "classicalCustody":hex::encode(c.classical_custody), "nonce":c.nonce.to_string(), "signerCount":c.signer_count,
+            })),
             signers,
             next_page_token: inner.next_page_token.map(|t| BASE64_STANDARD.encode(t)),
             gasless_signer_count: inner.gasless_signer_count,
@@ -6251,6 +6342,8 @@ mod tests {
         };
         proto::MessageData {
             native_onboard_body: None,
+            custody_migration_body: None,
+            custody_rotation_body: None,
             r#type,
             fid: 1108653,
             timestamp: 100_000,

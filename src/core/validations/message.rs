@@ -15,7 +15,6 @@ use super::{cast, key, link, reaction, verification};
 use crate::version::version::{EngineVersion, ProtocolFeature};
 use alloy_primitives::hex::FromHex;
 use alloy_primitives::Address;
-use ed25519_dalek::{Signature, VerifyingKey};
 use fancy_regex::Regex;
 use prost::Message;
 use std::sync::LazyLock;
@@ -149,6 +148,14 @@ pub fn validate_message(
             MAX_DATA_BYTES
         };
 
+    let max_data_size = if version.is_enabled(ProtocolFeature::PostQuantumSignatures)
+        && (crate::post_quantum::is_control(message_data.r#type())
+            || message_data.r#type() == MessageType::KeyAdd)
+    {
+        8192
+    } else {
+        max_data_size
+    };
     if data_bytes.len() > max_data_size {
         return Err(ValidationError::DataBytesTooLong(max_data_size as u64));
     }
@@ -168,11 +175,22 @@ pub fn validate_message(
 
     validate_message_hash(message.hash_scheme, &data_bytes, &message.hash)?;
     if message_data.r#type == MessageType::NativeOnboard as i32 {
+        if message.signature_scheme == proto::SignatureScheme::Falcon512 as i32
+            && !version.is_enabled(ProtocolFeature::PostQuantumSignatures)
+        {
+            return Err(ValidationError::UnsupportedFeature);
+        }
         let mut normalized = message.clone();
         normalized.data = Some(message_data.clone());
         crate::native_registration::precheck(&normalized)
             .map_err(|_| ValidationError::InvalidData)?;
+    } else if version.is_enabled(ProtocolFeature::PostQuantumSignatures) {
+        crate::post_quantum::envelope::validate(message, &data_bytes)?;
+        crate::post_quantum::registry::validate_body(message)?;
     } else {
+        if crate::post_quantum::is_control(message_data.r#type()) {
+            return Err(ValidationError::UnsupportedFeature);
+        }
         validate_signature(
             message.signature_scheme,
             &message.hash,
@@ -251,7 +269,13 @@ pub fn validate_message(
             validate_lend_storage_body(&lend_storage_body)?;
         }
         Some(proto::message_data::Body::KeyAddBody(key_add_body)) => {
-            key::validate_key_add_body(&key_add_body)?;
+            if key_add_body.key_type == 2
+                && version.is_enabled(ProtocolFeature::PostQuantumSignatures)
+            {
+                crate::post_quantum::registry::validate_falcon_key_add(key_add_body)?;
+            } else {
+                key::validate_key_add_body(&key_add_body)?;
+            }
         }
         Some(proto::message_data::Body::KeyRemoveBody(key_remove_body)) => {
             key::validate_key_remove_body(&key_remove_body)?;
@@ -386,19 +410,7 @@ fn validate_signature(
         return Err(ValidationError::InvalidSignatureScheme);
     }
 
-    if signature.is_empty() {
-        return Err(ValidationError::MissingSignature);
-    }
-
-    let sig = Signature::from_slice(signature).map_err(|_| ValidationError::InvalidSignature)?;
-    let public_key = VerifyingKey::try_from(signer.as_slice())
-        .map_err(|_| ValidationError::MissingOrInvalidSigner)?;
-
-    public_key
-        .verify_strict(data_bytes.as_slice(), &sig)
-        .map_err(|_| ValidationError::InvalidSignature)?;
-
-    Ok(())
+    super::signature_verification::verify_ed25519(signer, data_bytes, signature)
 }
 
 pub fn validate_message_hash(

@@ -467,6 +467,12 @@ impl ShardEngine {
             })
             .collect_vec();
 
+        let _signatures = validations::signature_verification::VerificationScope::prepare(
+            &self.db,
+            txn_batch,
+            &snapchain_txns,
+            version,
+        );
         let mut events = vec![];
         let mut validation_error_count = 0;
         let mut max_block_event_seqnum = self.stores.block_event_store.max_seqnum()?;
@@ -718,6 +724,12 @@ impl ShardEngine {
             },
         }
 
+        let _signatures = validations::signature_verification::VerificationScope::prepare(
+            &self.db,
+            txn_batch,
+            transactions,
+            version,
+        );
         for snapchain_txn in transactions {
             let (account_root, txn_events, _, last_block_event_seqnum) = self
                 .replay_snapchain_txn(
@@ -782,12 +794,29 @@ impl ShardEngine {
                 transfer.proof.as_ref().map_or(0, |p| p.fid)
             }
             Some(TrieMessage::NativeRegistration(record)) => record.fid,
+            Some(TrieMessage::PostQuantumState(row)) => row.fid,
             None => 0,
         };
         let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
             native_key || !crate::native_registration::is_native_fid(raw_fid),
         );
         let (hub_event, fid) = match &trie_message.trie_message {
+            Some(TrieMessage::PostQuantumState(row)) => {
+                crate::post_quantum::registry::import_row(txn_batch, row, &trie_message.trie_key)?;
+                (
+                    HubEvent::new_event(
+                        proto::HubEventType::MergeMessage,
+                        proto::hub_event::Body::MergeMessageBody(proto::MergeMessageBody {
+                            post_quantum_changes: vec![proto::PostQuantumStateChange {
+                                before: None,
+                                after: Some(row.clone()),
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    row.fid,
+                )
+            }
             Some(TrieMessage::NativeRegistration(record)) => {
                 if !native_key {
                     return Err(HubError::validation_failure(
@@ -807,14 +836,15 @@ impl ShardEngine {
                     .into());
                 }
                 crate::native_registration::apply_record(&self.db, txn_batch, record)?;
-                (
-                    crate::native_registration::event(
-                        &self.stores.event_handler,
-                        txn_batch,
-                        record,
-                    )?,
-                    record.fid,
-                )
+                let mut event = crate::native_registration::event(
+                    &self.stores.event_handler,
+                    txn_batch,
+                    record,
+                )?;
+                if let Some(proto::hub_event::Body::MergeMessageBody(body)) = &mut event.body {
+                    body.post_quantum_changes.clear();
+                }
+                (event, record.fid)
             }
             Some(TrieMessage::UserMessage(m)) => {
                 let events = self.merge_message(m, txn_batch, channel_messages_enabled)?;
@@ -889,6 +919,7 @@ impl ShardEngine {
         channel_messages_enabled: bool,
     ) -> Result<(), EngineError> {
         let trie_message = ShardTrieEntryWithMessage {
+            falcon_public_key: vec![],
             trie_message: Some(TrieMessage::UserMessage(message.clone())),
             ..Default::default()
         };
@@ -965,6 +996,18 @@ impl ShardEngine {
                     .ok_or(MessageValidationError::BlockEventMissingBody)?;
                 let msg_type = message.msg_type();
                 if msg_type == MessageType::NativeOnboard {
+                    if message.signature_scheme == proto::SignatureScheme::Falcon512 as i32
+                        && !EngineVersion::version_for(
+                            &FarcasterTime::new(block_event.block_timestamp()),
+                            self.network,
+                        )
+                        .is_enabled(ProtocolFeature::PostQuantumSignatures)
+                    {
+                        return Err(HubError::validation_failure(
+                            "Falcon registration predates activation",
+                        )
+                        .into());
+                    }
                     let record = merge_message_event
                         .native_registration
                         .as_ref()
@@ -1019,7 +1062,8 @@ impl ShardEngine {
                 // Native registry records are replicated everywhere, and their
                 // key events continue to merge on every shard.
                 if block_event.seqnum() > crate::native_registration::FORK_EVENT_BASE
-                    && matches!(msg_type, MessageType::KeyAdd | MessageType::KeyRemove)
+                    && (matches!(msg_type, MessageType::KeyAdd | MessageType::KeyRemove)
+                        || crate::post_quantum::is_control(msg_type))
                     && !crate::native_registration::is_native_fid(message.fid())
                 {
                     let num_shards = self
@@ -1037,6 +1081,52 @@ impl ShardEngine {
                             return Ok(vec![]);
                         }
                     }
+                }
+                if crate::post_quantum::is_control(msg_type)
+                    || (matches!(msg_type, MessageType::KeyAdd | MessageType::KeyRemove)
+                        && (matches!(message.signature_scheme, 3 | 4)
+                            || crate::post_quantum::registry::custody(
+                                &self.db,
+                                txn_batch,
+                                message.fid(),
+                            )?
+                            .is_some()))
+                {
+                    let version = EngineVersion::version_for(
+                        &FarcasterTime::new(block_event.block_timestamp()),
+                        self.network,
+                    );
+                    if !version.is_enabled(ProtocolFeature::PostQuantumSignatures) {
+                        return Err(HubError::validation_failure(
+                            "Falcon upgrade not active for source block",
+                        )
+                        .into());
+                    }
+                    // Legacy FID custody lives only on its owning data shard.
+                    // This also works when Falcon is activated independently
+                    // of the native-registration fork configuration.
+                    if !crate::native_registration::is_native_fid(message.fid())
+                        && self
+                            .stores
+                            .onchain_event_store
+                            .get_custody_address(message.fid(), Some(txn_batch))?
+                            .is_none()
+                    {
+                        return Ok(vec![]);
+                    }
+                    let mut event = crate::post_quantum::registry::merge(
+                        &self.db,
+                        &self.stores.onchain_event_store,
+                        message,
+                        txn_batch,
+                        block_event.block_timestamp(),
+                        true,
+                    )?;
+                    self.stores
+                        .event_handler
+                        .commit_transaction(txn_batch, &mut event)?;
+                    self.update_trie(trie_ctx, &event, txn_batch)?;
+                    return Ok(vec![event]);
                 }
                 // Per-msg-type feature gating and merge strategy for shard-0-hosted user
                 // messages, decided together so the two can never disagree about a type. Any
@@ -1530,7 +1620,7 @@ impl ShardEngine {
         let _fid_encoding = crate::native_registration::FidEncodingScope::or_next(
             &self.stores.native_registration,
             self.shard_id,
-            self.get_confirmed_height().block_number.saturating_add(1),
+            || self.get_confirmed_height().block_number.saturating_add(1),
         );
         let now = std::time::Instant::now();
         let total_user_messages = snapchain_txn.user_messages.len();
@@ -1981,7 +2071,21 @@ impl ShardEngine {
                         version.is_enabled(ProtocolFeature::ChannelMessages),
                     );
                     match result {
-                        Ok(merge_events) => {
+                        Ok(mut merge_events) => {
+                            let changes = crate::post_quantum::registry::record_use(
+                                &self.db, txn_batch, msg,
+                            )?;
+                            if !changes.is_empty() {
+                                if let Some(event) = merge_events.first_mut() {
+                                    if let Some(proto::hub_event::Body::MergeMessageBody(body)) =
+                                        &mut event.body
+                                    {
+                                        body.post_quantum_changes.extend(changes);
+                                    }
+                                    use crate::storage::store::account::HubEventStorageExt;
+                                    HubEvent::put_event_transaction(txn_batch, event)?;
+                                }
+                            }
                             // Dual-write to hyper shadow stores (same txn, different key space)
                             self.merge_message_hyper(msg, txn_batch);
 
@@ -2539,7 +2643,7 @@ impl ShardEngine {
         let _fid_encoding = crate::native_registration::FidEncodingScope::or_next(
             &self.stores.native_registration,
             self.shard_id,
-            self.get_confirmed_height().block_number.saturating_add(1),
+            || self.get_confirmed_height().block_number.saturating_add(1),
         );
         let now = std::time::Instant::now();
 
@@ -2575,13 +2679,28 @@ impl ShardEngine {
             version,
         )?;
 
+        let falcon_authorized = crate::post_quantum::registry::authenticate(
+            &self.db,
+            read_txn,
+            message,
+            version,
+            timestamp.to_u64(),
+            true,
+        )?;
+        if crate::post_quantum::is_control(message.msg_type()) {
+            return Err(MessageValidationError::InvalidMessageType(
+                message_data.r#type,
+            ));
+        }
         // 1. Check that the user has a custody address
         // If not in the temp cache, fall back to the DB
-        self.stores
-            .onchain_event_store
-            .get_custody_address(message_data.fid, Some(read_txn))
-            .map_err(|_| MessageValidationError::MissingFid)?
-            .ok_or(MessageValidationError::MissingFid)?;
+        if !falcon_authorized {
+            self.stores
+                .onchain_event_store
+                .get_custody_address(message_data.fid, Some(read_txn))
+                .map_err(|_| MessageValidationError::MissingFid)?
+                .ok_or(MessageValidationError::MissingFid)?;
+        }
 
         // 2. Check that the user has a valid signer.
         //
@@ -2604,7 +2723,7 @@ impl ShardEngine {
                 message_data.r#type,
             ));
         }
-        if !is_key_message {
+        if !is_key_message && !falcon_authorized {
             let active_key = crate::storage::store::account::get_active_key(
                 &self.stores.onchain_event_store,
                 &self.db,

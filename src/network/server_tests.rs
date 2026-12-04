@@ -756,6 +756,8 @@ mod tests {
                         r#type: proto::MessageType::NativeOnboard as i32,
                         native_onboard_body: Some(
                             proto::HyperNativeOnboardBody {
+                                falcon_custody_key: vec![],
+                                falcon_recovery_key: vec![],
                                 custody_address: custody.address().to_vec(),
                                 ..Default::default()
                             }
@@ -865,6 +867,8 @@ mod tests {
                 timestamp: 100,
                 native_onboard_body: Some(
                     proto::HyperNativeOnboardBody {
+                        falcon_custody_key: vec![],
+                        falcon_recovery_key: vec![],
                         custody_address: custody.clone(),
                         ..Default::default()
                     }
@@ -9627,6 +9631,8 @@ mod tests {
         let message = proto::Message {
             data: Some(MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 r#type: MessageType::KeyAdd as i32,
                 fid,
                 timestamp: 100_000,
@@ -9886,6 +9892,8 @@ mod tests {
             message: Some(proto::Message {
                 data: Some(MessageData {
                     native_onboard_body: None,
+                    custody_migration_body: None,
+                    custody_rotation_body: None,
                     r#type: MessageType::KeyAdd as i32,
                     fid,
                     timestamp: 50_000,

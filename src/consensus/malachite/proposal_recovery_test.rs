@@ -31,7 +31,7 @@ fn process(
                     ConsensusMsg::Vote(v) => v.to_sign_bytes(),
                     ConsensusMsg::Proposal(p) => p.to_sign_bytes(),
                 };
-                resume.resume_with(public.verify(&bytes, &signed.signature.0))
+                resume.resume_with(public.verify(crate::core::consensus_keys::ConsensusDomain::Proposal, &bytes, &signed.signature.0))
             }
             Effect::SignVote(vote, resume) => {
                 let sig = Signature(key.sign(&vote.to_sign_bytes()));

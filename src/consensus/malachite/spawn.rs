@@ -22,7 +22,6 @@ use crate::consensus::malachite::snapchain_codec::SnapchainCodec;
 use crate::consensus::validator::ShardValidator;
 use crate::core::types::{ShardId, SnapchainValidatorContext};
 use crate::network::gossip::GossipEvent;
-use crate::network::mesh::view::peer_id_from_validator_key;
 use crate::utils::statsd_wrapper::StatsdClientWrapper;
 use informalsystems_malachitebft_engine::sync::{Params as SyncParams, Sync, SyncRef};
 use informalsystems_malachitebft_engine::util::events::TxEvent;
@@ -206,7 +205,7 @@ impl MalachiteConsensusActors {
         // Validators sync only from other validators.
         let sync_peers = shard_validator
             .all_validators()
-            .filter_map(|validator| peer_id_from_validator_key(&validator.address.0))
+            .map(|validator| validator.public_key.peer_id())
             .map(|peer_id| MalachitePeerId::from_libp2p(&peer_id))
             .collect();
         let network_actor = spawn_network_actor(

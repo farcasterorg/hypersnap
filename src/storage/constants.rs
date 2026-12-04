@@ -70,6 +70,8 @@ pub enum RootPrefix {
      * fixture, and is the natural target of any future "reset the channel replica"
      * range delete — none of which should touch rows derived from local reactions. */
     ChannelFollow = 25,
+    // Authenticated Falcon custody, signer and pair rows; independent of legacy indexes.
+    PostQuantum = 26,
 
     // Hyper-mode prefixes: shadow key space that retains messages pruned
     // from the snapchain-compatible stores. These MUST NOT collide with

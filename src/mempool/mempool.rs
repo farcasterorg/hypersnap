@@ -513,9 +513,33 @@ impl ReadNodeMempool {
             );
         }
         use crate::storage::store::account::verify_message_signer;
+        let version = EngineVersion::current(self.network);
+        let route = crate::mempool::routing::route_message(
+            &self.message_router,
+            message,
+            self.num_shards,
+            version,
+        );
+        if version.is_enabled(ProtocolFeature::PostQuantumSignatures) && route == 0 {
+            // Shard zero owns these writes; its signer clocks are independent
+            // of data-shard activity, as in block-engine validation.
+            if crate::post_quantum::registry::validate_authorization(
+                &self.block_stores.db,
+                &self.block_stores.onchain_event_store,
+                message,
+                version,
+                FarcasterTime::current().to_u64(),
+                false,
+            )? {
+                return Ok(());
+            }
+        }
         let result = if matches!(
             message.msg_type(),
-            MessageType::KeyAdd | MessageType::KeyRemove
+            MessageType::KeyAdd
+                | MessageType::KeyRemove
+                | MessageType::CustodyMigration
+                | MessageType::CustodyRotation
         ) {
             let height = self
                 .block_stores
@@ -526,7 +550,7 @@ impl ReadNodeMempool {
             let _encoding = crate::native_registration::FidEncodingScope::or_next(
                 &self.block_stores.native_registration,
                 0,
-                height,
+                || height,
             );
             verify_message_signer(
                 &self.block_stores.onchain_event_store,
@@ -549,7 +573,7 @@ impl ReadNodeMempool {
             let _encoding = crate::native_registration::FidEncodingScope::or_next(
                 &stores.native_registration,
                 shard,
-                height,
+                || height,
             );
             verify_message_signer(&stores.onchain_event_store, &stores.db, message)
         };
@@ -897,6 +921,12 @@ impl Mempool {
                     }
                 }
 
+                if crate::post_quantum::is_control(user_msg.msg_type()) {
+                    // Custody recovery must remain available when storage or
+                    // an app's ordinary message-rate allowance is exhausted.
+                    return false;
+                }
+
                 if self.fixed_rate_limit_active(shard) {
                     // Custody operations keep their existing separate protection. Native
                     // onboarding has not yet established a FID and must not share FID 0's bucket.
@@ -1036,6 +1066,13 @@ impl Mempool {
         // hook at mempool admission.
         if let MempoolMessage::UserMessage(user_msg) = message {
             let msg_type = user_msg.msg_type();
+            if (crate::post_quantum::is_control(msg_type)
+                || matches!(user_msg.signature_scheme, 3 | 4))
+                && !EngineVersion::current(self.read_node_mempool.network)
+                    .is_enabled(ProtocolFeature::PostQuantumSignatures)
+            {
+                return Err(HubError::validation_failure("Falcon upgrade not active"));
+            }
             if matches!(
                 msg_type,
                 MessageType::ChannelUpdate

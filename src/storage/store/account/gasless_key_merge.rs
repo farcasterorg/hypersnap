@@ -255,6 +255,7 @@ pub fn merge_key_add(
     Ok(HubEvent::new_event(
         HubEventType::MergeMessage,
         hub_event::Body::MergeMessageBody(proto::MergeMessageBody {
+            post_quantum_changes: vec![],
             native_registration: None,
             message: Some(msg.clone()),
             deleted_messages,
@@ -374,6 +375,7 @@ pub fn merge_key_remove(
     Ok(HubEvent::new_event(
         HubEventType::MergeMessage,
         hub_event::Body::MergeMessageBody(proto::MergeMessageBody {
+            post_quantum_changes: vec![],
             native_registration: None,
             message: Some(msg.clone()),
             deleted_messages: record.message.into_iter().collect(),

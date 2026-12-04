@@ -7,7 +7,7 @@ use crate::core::error::HubError;
 use crate::hyper::StateContext;
 use crate::proto::{
     message_data::Body, CastingMode, ChannelMemberAction, ChannelModerateAction, ChannelPinBody,
-    ChannelUpdateBody, HubEvent, MembershipMode, Message, MessageType, SignatureScheme,
+    ChannelUpdateBody, HubEvent, MembershipMode, Message, MessageType,
 };
 use crate::storage::constants::{RootPrefix, UserPostfix, PAGE_SIZE_MAX};
 use crate::storage::db::{PageOptions, RocksDB, RocksDbTransactionBatch};
@@ -173,7 +173,7 @@ fn is_channel_message(message: &Message, expected_type: MessageType) -> bool {
     let Some(data) = message.data.as_ref() else {
         return false;
     };
-    if message.signature_scheme != SignatureScheme::Ed25519 as i32
+    if !crate::post_quantum::is_user_scheme(message.signature_scheme)
         || data.r#type != expected_type as i32
     {
         return false;

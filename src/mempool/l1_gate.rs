@@ -329,7 +329,7 @@ impl GossipL1GateWorker {
         let _encoding = crate::native_registration::FidEncodingScope::or_next(
             &stores.native_registration,
             stores.shard_id,
-            height,
+            || height,
         );
         verify_message_signer(&stores.onchain_event_store, &stores.db, message)
             .map_err(|_| Refusal::Rejected("inactive_signer"))?;

@@ -8,9 +8,7 @@ use super::{
 use crate::hyper::StateContext;
 use crate::version::version::ProtocolFeature;
 use crate::{
-    core::error::HubError,
-    proto::{link_body::Target, SignatureScheme},
-    storage::store::account::StoreOptions,
+    core::error::HubError, proto::link_body::Target, storage::store::account::StoreOptions,
 };
 use crate::{proto::message_data::Body, storage::db::PageOptions};
 use crate::{proto::LinkBody, storage::util::increment_vec_u8};
@@ -547,7 +545,7 @@ impl StoreDef for LinkStore {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::LinkAdd as i32
             && data.body.is_some()
     }
@@ -558,7 +556,7 @@ impl StoreDef for LinkStore {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::LinkRemove as i32
             && data.body.is_some()
     }
@@ -569,7 +567,7 @@ impl StoreDef for LinkStore {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && message.data.is_some()
             && data.r#type == MessageType::LinkCompactState as i32
             && data.body.is_some()

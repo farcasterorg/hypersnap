@@ -1,3 +1,4 @@
+use crate::core::consensus_keys::{ConsensusDomain, ConsensusPublicKey};
 use core::fmt;
 use informalsystems_malachitebft_core_types::{
     self, AggregatedSignature, CommitSignature, SignedExtension, SignedMessage, SigningProvider,
@@ -58,7 +59,7 @@ pub trait Shardable {
     fn shard_id(&self) -> u32;
 }
 
-// TODO: Should validator keys be ECDSA?
+// Stable validator identities are independent of the active signing scheme.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(pub [u8; 32]);
 
@@ -105,20 +106,48 @@ impl fmt::Debug for Address {
 impl informalsystems_malachitebft_core_types::Address for Address {}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Ed25519 {}
+pub struct ConsensusSigningScheme {}
 
-#[derive(Clone, Debug)]
-pub struct Ed25519Provider {
+#[derive(Clone)]
+pub struct ConsensusSigningProvider {
     keypair: Arc<Keypair>,
+    falcon: Option<Arc<hypersnap_falcon::FalconSecretKey>>,
+    validator_sets: Option<Arc<crate::consensus::validator::StoredValidatorSets>>,
 }
 
-impl Ed25519Provider {
+impl ConsensusSigningProvider {
     pub fn new(keypair: Arc<Keypair>) -> Self {
-        Self { keypair }
+        Self {
+            keypair,
+            falcon: None,
+            validator_sets: None,
+        }
+    }
+    fn sign(&self, domain: ConsensusDomain, bytes: &[u8], height: Height) -> Vec<u8> {
+        let use_falcon = self.validator_sets.as_ref().is_some_and(|sets| {
+            sets.get_validator_set(height.block_number)
+                .validators
+                .iter()
+                .any(|v| {
+                    v.address.0 == self.keypair.public().to_bytes() && v.public_key.falcon.is_some()
+                })
+        });
+        if use_falcon {
+            let key = self
+                .falcon
+                .as_ref()
+                .expect("scheduled Falcon validator has a secret key");
+            hypersnap_falcon::sign(key, domain.domain(), bytes, &mut rand::rngs::OsRng)
+                .expect("valid Falcon consensus key")
+                .as_bytes()
+                .to_vec()
+        } else {
+            self.keypair.sign(bytes)
+        }
     }
 }
 
-impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
+impl SigningProvider<SnapchainValidatorContext> for ConsensusSigningProvider {
     fn sign_vote(
         &self,
         vote: <SnapchainValidatorContext as informalsystems_malachitebft_core_types::Context>::Vote,
@@ -126,7 +155,7 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
         SnapchainValidatorContext,
         <SnapchainValidatorContext as informalsystems_malachitebft_core_types::Context>::Vote,
     > {
-        let signature = self.keypair.sign(&vote.to_sign_bytes());
+        let signature = self.sign(ConsensusDomain::Vote, &vote.to_sign_bytes(), vote.height);
         SignedVote::new(vote, Signature(signature))
     }
 
@@ -136,7 +165,7 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
         signature: &informalsystems_malachitebft_core_types::Signature<SnapchainValidatorContext>,
         public_key: &informalsystems_malachitebft_core_types::PublicKey<SnapchainValidatorContext>,
     ) -> bool {
-        let valid = public_key.verify(&vote.to_sign_bytes(), &signature.0);
+        let valid = public_key.verify(ConsensusDomain::Vote, &vote.to_sign_bytes(), &signature.0);
         if !valid {
             error!(
                 "Invalid signature on vote for {:?} at height {:?} by {:?}",
@@ -147,7 +176,11 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
     }
 
     fn sign_proposal(&self, proposal: Proposal) -> SignedProposal<SnapchainValidatorContext> {
-        let signature = self.keypair.sign(&proposal.to_sign_bytes());
+        let signature = self.sign(
+            ConsensusDomain::Proposal,
+            &proposal.to_sign_bytes(),
+            proposal.height,
+        );
         SignedProposal::new(proposal, Signature(signature))
     }
 
@@ -157,7 +190,11 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
         signature: &informalsystems_malachitebft_core_types::Signature<SnapchainValidatorContext>,
         public_key: &informalsystems_malachitebft_core_types::PublicKey<SnapchainValidatorContext>,
     ) -> bool {
-        let valid = public_key.verify(&proposal.to_sign_bytes(), &signature.0);
+        let valid = public_key.verify(
+            ConsensusDomain::Proposal,
+            &proposal.to_sign_bytes(),
+            &signature.0,
+        );
         if !valid {
             error!(
                 "Invalid signature on proposal for {:?} at height {:?} by {:?}",
@@ -171,7 +208,11 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
         &self,
         proposal_part: <SnapchainValidatorContext as informalsystems_malachitebft_core_types::Context>::ProposalPart,
     ) -> SignedMessage<SnapchainValidatorContext, <SnapchainValidatorContext as informalsystems_malachitebft_core_types::Context>::ProposalPart>{
-        let signature = self.keypair.sign(&proposal_part.to_sign_bytes());
+        let signature = self.sign(
+            ConsensusDomain::ProposalPart,
+            &proposal_part.to_sign_bytes(),
+            proposal_part.height.expect("proposal part height"),
+        );
         SignedProposalPart::new(proposal_part, Signature(signature))
     }
 
@@ -181,7 +222,11 @@ impl SigningProvider<SnapchainValidatorContext> for Ed25519Provider {
         signature: &informalsystems_malachitebft_core_types::Signature<SnapchainValidatorContext>,
         public_key: &informalsystems_malachitebft_core_types::PublicKey<SnapchainValidatorContext>,
     ) -> bool {
-        let valid = public_key.verify(&proposal_part.to_sign_bytes(), &signature.0);
+        let valid = public_key.verify(
+            ConsensusDomain::ProposalPart,
+            &proposal_part.to_sign_bytes(),
+            &signature.0,
+        );
         if !valid {
             error!(
                 "Invalid signature on proposal part at height {:?} by {:?}",
@@ -251,25 +296,27 @@ impl fmt::Display for InvalidSignatureError {
     }
 }
 
-// Ed25519 signature
-// Todo: Do we need the consensus-critical version? https://github.com/penumbra-zone/ed25519-consensus
+// Consensus signature bytes; the validator set selects their interpretation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Signature(pub Vec<u8>);
-pub type PublicKey = libp2p::identity::ed25519::PublicKey;
+pub type PublicKey = ConsensusPublicKey;
 pub type PrivateKey = libp2p::identity::ed25519::SecretKey;
 
-impl informalsystems_malachitebft_core_types::SigningScheme for Ed25519 {
+impl informalsystems_malachitebft_core_types::SigningScheme for ConsensusSigningScheme {
     type DecodingError = InvalidSignatureError;
     type Signature = Signature;
     type PublicKey = PublicKey;
     type PrivateKey = PrivateKey;
 
-    fn decode_signature(_bytes: &[u8]) -> Result<Self::Signature, Self::DecodingError> {
-        todo!()
+    fn decode_signature(bytes: &[u8]) -> Result<Self::Signature, Self::DecodingError> {
+        if bytes.len() != 64 && hypersnap_falcon::FalconSignature::from_bytes(bytes).is_err() {
+            return Err(InvalidSignatureError());
+        }
+        Ok(Signature(bytes.to_vec()))
     }
 
-    fn encode_signature(_signature: &Self::Signature) -> Vec<u8> {
-        todo!()
+    fn encode_signature(signature: &Self::Signature) -> Vec<u8> {
+        signature.0.clone()
     }
 }
 
@@ -395,10 +442,11 @@ pub struct SnapchainValidator {
 impl SnapchainValidator {
     pub fn new(
         shard_index: SnapchainShard,
-        public_key: PublicKey,
+        public_key: impl Into<PublicKey>,
         rpc_address: Option<String>,
         current_height: u64,
     ) -> Self {
+        let public_key = public_key.into();
         Self {
             shard_index: shard_index.shard_id(),
             address: Address(public_key.to_bytes()),
@@ -583,7 +631,7 @@ impl Proposal {
 #[derive(Clone, Debug)]
 pub struct SnapchainValidatorContext {
     keypair: Arc<Keypair>,
-    signing_provider: Ed25519Provider,
+    signing_provider: ConsensusSigningProvider,
 }
 
 impl SnapchainValidatorContext {
@@ -591,15 +639,38 @@ impl SnapchainValidatorContext {
         let keypair = Arc::new(keypair);
         Self {
             keypair: keypair.clone(),
-            signing_provider: Ed25519Provider::new(keypair),
+            signing_provider: ConsensusSigningProvider::new(keypair),
         }
     }
 
-    pub fn public_key(&self) -> PublicKey {
-        self.keypair.public()
+    pub fn with_falcon_schedule(
+        mut self,
+        secret: Option<hypersnap_falcon::FalconSecretKey>,
+        sets: crate::consensus::validator::StoredValidatorSets,
+    ) -> Result<Self, String> {
+        for validator in sets
+            .all_validators()
+            .filter(|v| v.address.0 == self.keypair.public().to_bytes())
+        {
+            if let Some(expected) = &validator.public_key.falcon {
+                if secret
+                    .as_ref()
+                    .is_none_or(|key| key.public_key() != expected.as_ref())
+                {
+                    return Err("missing or mismatched Falcon consensus private key".into());
+                }
+            }
+        }
+        self.signing_provider.falcon = secret.map(Arc::new);
+        self.signing_provider.validator_sets = Some(Arc::new(sets));
+        Ok(self)
     }
 
-    pub fn signing_provider(&self) -> Ed25519Provider {
+    pub fn public_key(&self) -> PublicKey {
+        self.keypair.public().into()
+    }
+
+    pub fn signing_provider(&self) -> ConsensusSigningProvider {
         self.signing_provider.clone()
     }
 }
@@ -617,7 +688,7 @@ impl informalsystems_malachitebft_core_types::Context for SnapchainValidatorCont
     type ValidatorSet = SnapchainValidatorSet;
     type Value = ShardHash;
     type Vote = Vote;
-    type SigningScheme = Ed25519;
+    type SigningScheme = ConsensusSigningScheme;
     type Extension = ();
 
     fn select_proposer<'a>(
@@ -886,5 +957,14 @@ impl CommitsExt for Commits {
             value,
             signatures,
         }
+    }
+}
+
+impl std::fmt::Debug for ConsensusSigningProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsensusSigningProvider")
+            .field("identity", &self.keypair.public())
+            .field("falcon", &self.falcon.is_some())
+            .finish()
     }
 }

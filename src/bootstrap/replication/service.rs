@@ -901,6 +901,27 @@ impl ReplicatorBootstrap {
             let mut trie_keys = HashSet::new();
             let num_messages = trie_messages.len();
 
+            let falcon_enabled = EngineVersion::version_for(
+                &crate::core::util::FarcasterTime::new(snapshot_timestamp),
+                self.fc_network,
+            )
+            .is_enabled(crate::version::version::ProtocolFeature::PostQuantumSignatures);
+            if !falcon_enabled
+                && trie_messages.iter().any(|entry| match &entry.trie_message {
+                    Some(TrieMessage::PostQuantumState(_)) => true,
+                    Some(TrieMessage::UserMessage(m)) => matches!(m.signature_scheme, 3 | 4),
+                    Some(TrieMessage::NativeRegistration(record)) => {
+                        record.registration.as_ref().is_some_and(|m| {
+                            m.signature_scheme == proto::SignatureScheme::Falcon512 as i32
+                        })
+                    }
+                    _ => false,
+                })
+            {
+                return Err(BootstrapError::GenericError(
+                    "Falcon state predates activation".into(),
+                ));
+            }
             // 5. Validate all the message signatures and hashes.
             Self::validate_messages_signatures(&trie_messages)?;
 
@@ -1188,9 +1209,25 @@ impl ReplicatorBootstrap {
                     )?;
                 }
 
+                if matches!(m.signature_scheme, 3 | 4) {
+                    crate::post_quantum::envelope::validate(
+                        m,
+                        &crate::post_quantum::envelope::data_bytes(m)?,
+                    )?;
+                    crate::post_quantum::envelope::verify_falcon(
+                        m,
+                        &trie_message_entry.falcon_public_key,
+                    )?;
+                    continue;
+                }
+                if m.signature_scheme != proto::SignatureScheme::Ed25519 as i32 {
+                    return Err(BootstrapError::ValidationError(
+                        validations::error::ValidationError::InvalidSignatureScheme,
+                    ));
+                }
                 if let (Ok(sig), Ok(key)) = (
                     Signature::from_slice(&m.signature),
-                    VerifyingKey::from_bytes(m.signer.as_slice().try_into().unwrap()),
+                    VerifyingKey::try_from(m.signer.as_slice()),
                 ) {
                     signatures.push(sig);
                     verifying_keys.push(key);

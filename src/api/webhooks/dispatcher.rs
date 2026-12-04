@@ -293,6 +293,8 @@ mod tests {
         Message {
             data: Some(MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 r#type: MessageType::CastAdd as i32,
                 fid,
                 timestamp: 0,
@@ -315,6 +317,8 @@ mod tests {
         Message {
             data: Some(MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 r#type: MessageType::LinkAdd as i32,
                 fid,
                 timestamp: 0,

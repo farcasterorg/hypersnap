@@ -30,6 +30,11 @@ impl Side {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    /// Enable Falcon/NTRU on the Hypersnap connection at the transport cutover.
+    #[serde(default)]
+    pub post_quantum: bool,
+    #[serde(default)]
+    pub tls_handshake: libp2p_tls::HandshakePolicy,
     pub rpc: String,
     /// Tried in order when the primary cannot answer GetInfo over gRPC.
     #[serde(default)]
@@ -97,6 +102,16 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<(), Error> {
+        if self.snapchain.post_quantum
+            || self.snapchain.tls_handshake != libp2p_tls::HandshakePolicy::Legacy
+        {
+            return Err("Snapchain requires its legacy libp2p transport".into());
+        }
+        if self.hypersnap.tls_handshake == libp2p_tls::HandshakePolicy::Falcon
+            && !self.hypersnap.post_quantum
+        {
+            return Err("Falcon TLS requires a Falcon Hypersnap peer identity".into());
+        }
         if !(1..=3).contains(&self.network)
             || self.poll_ms == 0
             || self.rpc_timeout_secs == 0
@@ -175,6 +190,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tls_upgrade_preserves_snapchain_and_requires_falcon_identity_in_strict_mode() {
+        use libp2p_tls::HandshakePolicy::{Compatible, Falcon, Legacy};
+        let example = include_str!("../../shuttle.example.toml");
+        let mut config: Config = toml::from_str(example).unwrap();
+        assert_eq!(config.hypersnap.tls_handshake, Legacy);
+        assert_eq!(config.snapchain.tls_handshake, Legacy);
+        config.hypersnap.tls_handshake = Compatible;
+        config.validate().unwrap();
+        config.hypersnap.tls_handshake = Falcon;
+        assert!(config.validate().is_err());
+        config.hypersnap.post_quantum = true;
+        config.validate().unwrap();
+        config.snapchain.tls_handshake = Compatible;
+        assert!(config.validate().is_err());
+    }
     #[test]
     fn example_and_explicit_start_blocks_parse_and_schedule_matches_validators() {
         let example = include_str!("../../shuttle.example.toml");

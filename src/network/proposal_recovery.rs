@@ -10,15 +10,38 @@ use std::{
 };
 
 pub(crate) fn proposal_signer(proposal: &Proposal, signature: &Signature) -> Option<PeerId> {
+    proposal_signer_in_set(proposal, signature, None)
+}
+
+pub(crate) fn proposal_signer_in_set(
+    proposal: &Proposal,
+    signature: &Signature,
+    sets: Option<&crate::consensus::validator::StoredValidatorSets>,
+) -> Option<PeerId> {
     if proposal.shard_hash.hash.len() != 32
         || proposal.shard_hash.shard_index != proposal.height.shard_index
         || proposal.round.is_nil()
     {
         return None;
     }
-    let key = PublicKey::try_from_bytes(&proposal.proposer.0).ok()?;
-    key.verify(&proposal.to_sign_bytes(), &signature.0)
-        .then(|| PeerId::from_public_key(&key.into()))
+    let key = match sets {
+        Some(sets) => {
+            sets.get_validator_set(proposal.height.block_number)
+                .validators
+                .into_iter()
+                .find(|v| v.address == proposal.proposer)?
+                .public_key
+        }
+        None => PublicKey::try_from_bytes(&proposal.proposer.0).ok()?,
+    };
+    if !key.verify(
+        crate::core::consensus_keys::ConsensusDomain::Proposal,
+        &proposal.to_sign_bytes(),
+        &signature.0,
+    ) {
+        return None;
+    }
+    Some(key.peer_id())
 }
 
 struct Pending {
@@ -33,9 +56,30 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct ProposalRecovery {
     pending: VecDeque<Pending>,
+    validator_sets:
+        std::collections::BTreeMap<u32, crate::consensus::validator::StoredValidatorSets>,
 }
 
 impl ProposalRecovery {
+    pub(crate) fn proposer_peer(&self, body: &WellFormedProposal) -> Option<PeerId> {
+        let height = body.height();
+        if self.validator_sets.is_empty() {
+            return super::mesh::view::peer_id_from_validator_key(&body.proposer_address().0);
+        }
+        self.validator_sets
+            .get(&height.shard_index)?
+            .get_validator_set(height.block_number)
+            .validators
+            .into_iter()
+            .find(|validator| validator.address == *body.proposer_address())
+            .map(|validator| validator.public_key.peer_id())
+    }
+
+    pub fn configure(&mut self, config: &crate::consensus::consensus::Config) {
+        self.validator_sets = (0..=config.num_shards)
+            .map(|s| (s, config.to_stored_validator_sets(s)))
+            .collect();
+    }
     pub fn process(
         &mut self,
         author: Option<PeerId>,
@@ -58,8 +102,13 @@ impl ProposalRecovery {
                 };
                 if header.pol_round.is_nil()
                     || header.pol_round >= header.round
-                    || proposal_signer(&header, &Signature(signed.signature.clone()))
-                        != Some(author)
+                    || (!self.validator_sets.is_empty()
+                        && !self.validator_sets.contains_key(&header.height.shard_index))
+                    || proposal_signer_in_set(
+                        &header,
+                        &Signature(signed.signature.clone()),
+                        self.validator_sets.get(&header.height.shard_index),
+                    ) != Some(author)
                 {
                     return vec![message];
                 }
@@ -75,8 +124,7 @@ impl ProposalRecovery {
                 let Ok(body) = WellFormedProposal::try_from(raw.clone()) else {
                     return vec![message];
                 };
-                let original_author =
-                    super::mesh::view::peer_id_from_validator_key(&body.proposer_address().0);
+                let original_author = self.proposer_peer(&body);
                 (
                     body.height(),
                     body.shard_hash().hash.clone(),
@@ -197,6 +245,82 @@ mod tests {
                     proposal.to_proto(),
                 )),
             })),
+        }
+    }
+
+    #[test]
+    fn falcon_recovery_binds_headers_and_bodies_to_the_configured_peer() {
+        use crate::consensus::consensus::{Config, ValidatorSetConfig};
+        use crate::consensus::validator::{StoredValidatorSet, StoredValidatorSets};
+        use crate::core::types::{ShardId, SnapchainShard};
+        for shard in 0..=2 {
+            let (legacy, body, header) = fixture(shard);
+            let falcon = hypersnap_falcon::keygen(&mut rand::rngs::OsRng);
+            let binding = format!(
+                "{}:{}",
+                hex::encode(legacy.public().to_bytes()),
+                hex::encode(falcon.public_key().as_bytes())
+            );
+            let set = ValidatorSetConfig {
+                effective_at: 0,
+                shard_ids: vec![shard],
+                validator_public_keys: vec![binding],
+            };
+            let configured = Config::default().with(vec![shard], vec![set.clone()]);
+            let peer = libp2p::identity::Keypair::falcon_from_bytes(falcon.as_bytes())
+                .unwrap()
+                .public()
+                .to_peer_id();
+            let sets = StoredValidatorSets::new(
+                shard,
+                vec![StoredValidatorSet::new(SnapchainShard::new(shard), &set)],
+            );
+            let signature = hypersnap_falcon::sign(
+                &falcon,
+                hypersnap_falcon::domains::CONSENSUS_PROPOSAL,
+                &header.to_sign_bytes(),
+                &mut rand::rngs::OsRng,
+            )
+            .unwrap();
+            assert_eq!(
+                proposal_signer_in_set(
+                    &header,
+                    &Signature(signature.as_bytes().to_vec()),
+                    Some(&sets)
+                ),
+                Some(peer)
+            );
+            let mut message = signed(&legacy, &header);
+            if let Some(Payload::Consensus(signed)) = &mut message.gossip_message {
+                signed.signature = signature.as_bytes().to_vec();
+            }
+            for author in [
+                peer,
+                libp2p::identity::PublicKey::from(legacy.public()).to_peer_id(),
+            ] {
+                let mut recovery = ProposalRecovery::default();
+                // Install the exact shard fixture (including shards above num_shards).
+                recovery
+                    .validator_sets
+                    .insert(shard, configured.to_stored_validator_sets(shard));
+                recovery.process(Some(author), message.clone());
+                let output = recovery.process(Some(author), body.clone());
+                let recovered = output.iter().find_map(|msg| match &msg.gossip_message {
+                    Some(Payload::FullProposal(raw)) => Some(raw),
+                    _ => None,
+                });
+                if author == peer {
+                    let recovered =
+                        WellFormedProposal::try_from(recovered.unwrap().clone()).unwrap();
+                    assert_eq!(recovery.proposer_peer(&recovered), Some(peer));
+                    assert_eq!(*recovered.proposer_address(), header.proposer);
+                } else {
+                    assert!(
+                        recovered.is_none(),
+                        "old Ed25519 author cannot recover a Falcon proposal"
+                    );
+                }
+            }
         }
     }
 

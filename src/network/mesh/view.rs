@@ -1,10 +1,7 @@
 //! Validator classification + enrichment for the mesh view.
 //!
-//! Validator identity is cryptographic, not heuristic: a node's libp2p keypair
-//! *is* its validator signing key, and a validator's `Address` is its 32-byte
-//! Ed25519 public key. So a validator's `PeerId` derives deterministically from
-//! its public key, and we identify validators by mapping connected peer IDs to
-//! the set of validator-derived PeerIds — no gossipsub topic heuristic.
+//! Validator peer IDs derive from their configured signing key. After the
+//! upgrade, the Falcon binding authenticates the stable historical address.
 
 use crate::proto;
 use libp2p::PeerId;
@@ -15,11 +12,10 @@ use std::collections::HashMap;
 pub type ValidatorPeerIds = HashMap<PeerId, Vec<u8>>;
 
 /// Derive the libp2p `PeerId` (and raw public key bytes) for a validator's
-/// hex-encoded Ed25519 public key. Returns `None` for malformed keys.
+/// configured Ed25519 key or Ed25519:Falcon binding. Returns `None` for malformed keys.
 pub fn peer_id_from_validator_hex(hex_key: &str) -> Option<(PeerId, Vec<u8>)> {
-    let bytes = hex::decode(hex_key).ok()?;
-    let peer_id = peer_id_from_validator_key(&bytes)?;
-    Some((peer_id, bytes))
+    let key = crate::core::consensus_keys::ConsensusPublicKey::from_config(hex_key).ok()?;
+    Some((key.peer_id(), key.to_bytes().to_vec()))
 }
 
 /// Derive the libp2p `PeerId` for a validator's raw Ed25519 public key. Returns `None` for
