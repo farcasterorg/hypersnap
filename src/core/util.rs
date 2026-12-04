@@ -1,12 +1,11 @@
+use crate::core::consensus_keys::ConsensusDomain;
 use informalsystems_malachitebft_core_types::{NilOrVal, ThresholdParams};
-use libp2p::identity::ed25519::PublicKey;
 
 use crate::consensus::validator::StoredValidatorSets;
 use crate::core::error::HubError;
 use crate::core::types::{CommitsExt, Vote, FARCASTER_EPOCH};
 use crate::proto::{self};
 use crate::version::version::{EngineVersion, ProtocolFeature};
-use itertools::Itertools;
 use prost::Message;
 use tracing::error;
 
@@ -124,7 +123,11 @@ pub fn expected_transactions_root(
     version: EngineVersion,
 ) -> Vec<u8> {
     if version.is_enabled(ProtocolFeature::HeaderTransactionsRoot) {
-        shard_transactions_hash(transactions)
+        if version.is_enabled(ProtocolFeature::PostQuantumSignatures) {
+            shard_transactions_hash(transactions)
+        } else {
+            shard_transactions_hash(&crate::post_quantum::historical_transactions(transactions))
+        }
     } else {
         vec![]
     }
@@ -175,35 +178,36 @@ pub fn verify_signatures(commits: &proto::Commits, validator_sets: &StoredValida
 
     let validator_set = validator_sets.get_validator_set(certificate.height.as_u64());
 
-    let mut expected_pubkeys = validator_set
-        .validators
-        .iter()
-        .map(|validator| validator.public_key.to_bytes());
-
     if !ThresholdParams::default().quorum.is_met(
         certificate.aggregated_signature.signatures.len() as u64,
-        expected_pubkeys.len() as u64,
+        validator_set.validators.len() as u64,
     ) {
         error!(%certificate.height, "Block did not have quorum");
         return false;
     }
-
+    let mut seen = std::collections::HashSet::new();
     for signature in certificate.aggregated_signature.signatures {
-        let address_bytes = &signature.address.0;
-        if !expected_pubkeys.contains(address_bytes) {
-            error!(%certificate.height, "Block contained signatures from unexpected signers");
+        if !seen.insert(signature.address.clone()) {
             return false;
         }
-
+        let Some(validator) = validator_set
+            .validators
+            .iter()
+            .find(|v| v.address == signature.address)
+        else {
+            return false;
+        };
         let vote = Vote::new_precommit(
             certificate.height,
             certificate.round,
             NilOrVal::Val(certificate.value_id.clone()),
             signature.address.clone(),
         );
-
-        let public_key = PublicKey::try_from_bytes(address_bytes).unwrap();
-        if !public_key.verify(&vote.to_sign_bytes(), &signature.signature.0) {
+        if !validator.public_key.verify(
+            ConsensusDomain::Vote,
+            &vote.to_sign_bytes(),
+            &signature.signature.0,
+        ) {
             error!(%certificate.height, "Block contained invalid signatures");
             return false;
         }

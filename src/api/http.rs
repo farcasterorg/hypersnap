@@ -6619,6 +6619,8 @@ mod tests {
         let reply_msg = crate::proto::Message {
             data: Some(crate::proto::MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 fid: mentioner_fid,
                 r#type: crate::proto::MessageType::CastAdd as i32,
                 timestamp: 1000,
@@ -6655,6 +6657,8 @@ mod tests {
         let reaction_msg = crate::proto::Message {
             data: Some(crate::proto::MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 fid: reactor_fid,
                 r#type: crate::proto::MessageType::ReactionAdd as i32,
                 timestamp: 2000,
@@ -6683,6 +6687,8 @@ mod tests {
         let follow_msg = crate::proto::Message {
             data: Some(crate::proto::MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 fid: follower_fid,
                 r#type: crate::proto::MessageType::LinkAdd as i32,
                 timestamp: 3000,
@@ -6707,6 +6713,8 @@ mod tests {
         let target_cast_msg = crate::proto::Message {
             data: Some(crate::proto::MessageData {
                 native_onboard_body: None,
+                custody_migration_body: None,
+                custody_rotation_body: None,
                 fid: target_fid,
                 r#type: crate::proto::MessageType::CastAdd as i32,
                 timestamp: 500,

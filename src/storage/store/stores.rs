@@ -172,7 +172,10 @@ impl Limits {
             | MessageType::ChannelMember
             | MessageType::ChannelPin
             | MessageType::ChannelModerate => StoreType::None,
-            MessageType::NativeOnboard | MessageType::None => StoreType::None,
+            MessageType::NativeOnboard
+            | MessageType::CustodyMigration
+            | MessageType::CustodyRotation
+            | MessageType::None => StoreType::None,
         }
     }
 

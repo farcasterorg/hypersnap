@@ -46,6 +46,10 @@ pub struct ValidatorSetConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub private_key: String,
+    /// Encoded Falcon-512 key for consensus and, when enabled, libp2p.
+    /// Validator-set entries bind `address_hex:falcon_public_hex`.
+    #[serde(default)]
+    pub falcon_private_key: Option<String>,
     pub num_shards: u32,
     #[serde(default)]
     pub native_registration: crate::native_registration::Config,
@@ -74,15 +78,49 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn network_keypair(&self, post_quantum: bool) -> Result<libp2p::identity::Keypair, String> {
+        if !post_quantum {
+            return Ok(self.keypair().into());
+        }
+        let encoded = self
+            .falcon_private_key
+            .as_ref()
+            .ok_or("gossip.post_quantum requires consensus.falcon_private_key")?;
+        libp2p::identity::Keypair::falcon_from_bytes(
+            &hex::decode(encoded).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub fn keypair(&self) -> Keypair {
         let bytes = hex::decode(&self.private_key).unwrap();
         let secret_key = SecretKey::try_from_bytes(bytes);
         Keypair::from(secret_key.unwrap())
     }
 
+    pub fn signing_context(
+        &self,
+        keypair: Keypair,
+        shard: u32,
+    ) -> Result<crate::core::types::SnapchainValidatorContext, String> {
+        let secret = self
+            .falcon_private_key
+            .as_ref()
+            .map(|encoded| {
+                hypersnap_falcon::FalconSecretKey::from_bytes(
+                    &hex::decode(encoded).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .transpose()?;
+        crate::core::types::SnapchainValidatorContext::new(keypair)
+            .with_falcon_schedule(secret, self.to_stored_validator_sets(shard))
+    }
+
     pub fn with(&self, shard_ids: Vec<u32>, validator_sets: Vec<ValidatorSetConfig>) -> Self {
         Self {
             private_key: self.private_key.clone(),
+            falcon_private_key: self.falcon_private_key.clone(),
             num_shards: shard_ids.len() as u32,
             native_registration: self.native_registration.clone(),
             shard_ids,
@@ -125,8 +163,10 @@ impl Config {
     /// validator's removal. Consensus still gates votes by membership at each height.
     pub fn is_scheduled_validator(&self) -> bool {
         let public_key = self.keypair().public().to_bytes();
-        let matches_key =
-            |encoded: &String| hex::decode(encoded).is_ok_and(|key| key.as_slice() == public_key);
+        let matches_key = |encoded: &String| {
+            hex::decode(encoded.split(':').next().unwrap())
+                .is_ok_and(|key| key.as_slice() == public_key)
+        };
         if let Some(sets) = &self.validator_sets {
             sets.iter().any(|set| {
                 set.shard_ids
@@ -182,6 +222,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             private_key: hex::encode(SecretKey::generate()),
+            falcon_private_key: None,
             shard_ids: vec![1],
             num_shards: 1,
             native_registration: Default::default(),
@@ -212,6 +253,39 @@ mod tests {
             validator_public_keys: keys.iter().map(|k| k.to_string()).collect(),
             shard_ids,
         }
+    }
+
+    #[test]
+    fn network_identity_requires_an_explicit_falcon_cutover() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.network_keypair(false).unwrap().key_type(),
+            libp2p::identity::KeyType::Ed25519
+        );
+        assert!(config.network_keypair(true).is_err());
+        let falcon = hypersnap_falcon::keygen(&mut rand::rngs::OsRng);
+        config.falcon_private_key = Some(hex::encode(falcon.as_bytes()));
+        let network = config.network_keypair(true).unwrap();
+        assert_eq!(network.key_type(), libp2p::identity::KeyType::Falcon);
+        assert_eq!(
+            config.network_keypair(false).unwrap().public(),
+            libp2p::identity::PublicKey::from(config.keypair().public())
+        );
+        let binding = format!(
+            "{}:{}",
+            hex::encode(config.keypair().public().to_bytes()),
+            hex::encode(falcon.public_key().as_bytes())
+        );
+        let config = config.with(vec![1], vec![vset(0, vec![0, 1], &[&binding])]);
+        assert!(config.is_scheduled_validator());
+        assert_eq!(
+            config.latest_validator_public_keys(),
+            vec![binding.clone(), binding]
+        );
+        let peers = crate::network::mesh::view::build_validator_peer_ids(
+            config.latest_validator_public_keys().iter(),
+        );
+        assert!(peers.contains_key(&network.public().to_peer_id()));
     }
 
     #[test]

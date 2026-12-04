@@ -986,7 +986,7 @@ impl BlockEngine {
         let _fid_encoding = crate::native_registration::FidEncodingScope::or_next(
             &self.stores.native_registration,
             0,
-            self.get_confirmed_height().block_number.saturating_add(1),
+            || self.get_confirmed_height().block_number.saturating_add(1),
         );
         // Ensure message data is present
         let message_data = message
@@ -1024,12 +1024,25 @@ impl BlockEngine {
             )?;
             return Ok(None);
         }
+        let falcon_authorized = crate::post_quantum::registry::authenticate(
+            &self.stores.db,
+            txn_batch,
+            message,
+            version,
+            timestamp.to_u64(),
+            false,
+        )?;
+        if crate::post_quantum::is_control(message.msg_type()) {
+            return Ok(None);
+        }
         // 1. Check that the user has a custody address
-        self.stores
-            .onchain_event_store
-            .get_custody_address(message_data.fid, Some(txn_batch))
-            .map_err(|_| MessageValidationError::MissingFid)?
-            .ok_or(MessageValidationError::MissingFid)?;
+        if !falcon_authorized {
+            self.stores
+                .onchain_event_store
+                .get_custody_address(message_data.fid, Some(txn_batch))
+                .map_err(|_| MessageValidationError::MissingFid)?
+                .ok_or(MessageValidationError::MissingFid)?;
+        }
 
         // 2. Check that the user has a valid signer.
         //
@@ -1047,7 +1060,7 @@ impl BlockEngine {
         if is_key_message && !version.is_enabled(ProtocolFeature::GaslessSigners) {
             return Err(MessageValidationError::InvalidMessageType);
         }
-        if !is_key_message {
+        if !is_key_message && !falcon_authorized {
             let active_key = crate::storage::store::account::get_active_key(
                 &self.stores.onchain_event_store,
                 &self.stores.db,
@@ -1523,7 +1536,7 @@ impl BlockEngine {
         let _fid_encoding = crate::native_registration::FidEncodingScope::or_next(
             &self.stores.native_registration,
             0,
-            self.get_confirmed_height().block_number.saturating_add(1),
+            || self.get_confirmed_height().block_number.saturating_add(1),
         );
         let mut hub_events = vec![];
         let mut validation_errors = vec![];
@@ -1622,12 +1635,18 @@ impl BlockEngine {
         let mut native_order;
         let user_messages = if snapchain_txn.user_messages.iter().any(|m| {
             m.msg_type() == MessageType::NativeOnboard
-                || m.data
-                    .as_ref()
-                    .is_some_and(|d| d.native_onboard_body.is_some())
+                || m.data.as_ref().is_some_and(|d| {
+                    d.native_onboard_body.is_some()
+                        || d.custody_migration_body.is_some()
+                        || d.custody_rotation_body.is_some()
+                })
         }) {
             native_order = snapchain_txn.user_messages.clone();
             for data in native_order.iter_mut().filter_map(|m| m.data.as_mut()) {
+                crate::post_quantum::normalize_data(
+                    data,
+                    version.is_enabled(ProtocolFeature::PostQuantumSignatures),
+                );
                 crate::native_registration::normalize_data(
                     data,
                     self.stores.native_registration.active(
@@ -1661,6 +1680,7 @@ impl BlockEngine {
             &snapchain_txn.user_messages
         };
         for message in user_messages {
+            let event_start = hub_events.len();
             let validation_storage_slot = match message.msg_type() {
                 MessageType::VerificationAddEthAddress | MessageType::VerificationRemove => {
                     &verification_storage_slot
@@ -1676,6 +1696,33 @@ impl BlockEngine {
                 verification_counts,
             ) {
                 Ok(channel_dispatch) => match message.msg_type() {
+                    kind if version.is_enabled(ProtocolFeature::PostQuantumSignatures)
+                        && (crate::post_quantum::is_control(kind)
+                            || (matches!(kind, MessageType::KeyAdd | MessageType::KeyRemove)
+                                && crate::post_quantum::registry::custody(
+                                    &self.db,
+                                    txn_batch,
+                                    message.fid(),
+                                )?
+                                .is_some())) =>
+                    {
+                        match crate::post_quantum::registry::merge(
+                            &self.db,
+                            &self.stores.onchain_event_store,
+                            message,
+                            txn_batch,
+                            timestamp.to_u64(),
+                            false,
+                        ) {
+                            Ok(mut event) => {
+                                self.stores
+                                    .event_handler
+                                    .commit_transaction(txn_batch, &mut event)?;
+                                hub_events.push(event);
+                            }
+                            Err(error) => validation_errors.push(error.into()),
+                        }
+                    }
                     MessageType::NativeOnboard => {
                         let height = self
                             .stores
@@ -1872,6 +1919,22 @@ impl BlockEngine {
                     validation_errors.push(err);
                 }
             }
+            for event in &mut hub_events[event_start..] {
+                let mut changed = false;
+                if let Some(proto::hub_event::Body::MergeMessageBody(body)) = &mut event.body {
+                    if let Some(message) = &body.message {
+                        let changes = crate::post_quantum::registry::record_use(
+                            &self.db, txn_batch, message,
+                        )?;
+                        changed = !changes.is_empty();
+                        body.post_quantum_changes.extend(changes);
+                    }
+                }
+                if changed {
+                    use crate::storage::store::account::HubEventStorageExt;
+                    HubEvent::put_event_transaction(txn_batch, event)?;
+                }
+            }
         }
 
         for event in &hub_events {
@@ -1956,7 +2019,9 @@ impl BlockEngine {
                                     )),
                                 }));
                             }
-                            MessageType::LendStorage
+                            MessageType::CustodyMigration
+                            | MessageType::CustodyRotation
+                            | MessageType::LendStorage
                             | MessageType::KeyAdd
                             | MessageType::KeyRemove
                             | MessageType::VerificationAddEthAddress
@@ -2129,6 +2194,10 @@ impl BlockEngine {
                     .iter_mut()
                     .filter_map(|m| m.data.as_mut())
                 {
+                    crate::post_quantum::normalize_data(
+                        data,
+                        version.is_enabled(ProtocolFeature::PostQuantumSignatures),
+                    );
                     crate::native_registration::normalize_data(
                         data,
                         self.stores
@@ -2144,6 +2213,10 @@ impl BlockEngine {
                 if !self.stores.storage_limits_disabled() && !storage_slot.is_active() {
                     transaction.user_messages.retain(|m| {
                         m.msg_type() == MessageType::NativeOnboard
+                            || (version.is_enabled(ProtocolFeature::PostQuantumSignatures)
+                                && (crate::post_quantum::is_control(m.msg_type())
+                                    || (m.msg_type() == MessageType::KeyRemove
+                                        && matches!(m.signature_scheme, 3 | 4))))
                             || (crate::native_registration::is_native_fid(m.fid())
                                 && matches!(
                                     m.msg_type(),
@@ -2160,6 +2233,12 @@ impl BlockEngine {
             })
             .collect_vec();
 
+        let _signatures = validations::signature_verification::VerificationScope::prepare(
+            &self.stores.db,
+            txn_batch,
+            &snapchain_txns,
+            version,
+        );
         self.set_height(&version, height);
 
         let mut all_hub_events = vec![];
@@ -2345,6 +2424,12 @@ impl BlockEngine {
             },
         }
 
+        let _signatures = validations::signature_verification::VerificationScope::prepare(
+            &self.stores.db,
+            txn_batch,
+            transactions,
+            version,
+        );
         self.set_height(&version, height);
 
         let mut all_hub_events = vec![];

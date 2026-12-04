@@ -21,6 +21,7 @@ pub mod native_registration;
 pub mod network;
 pub mod node;
 pub mod perf;
+pub mod post_quantum;
 pub mod shuttle;
 pub mod storage;
 pub mod utils;

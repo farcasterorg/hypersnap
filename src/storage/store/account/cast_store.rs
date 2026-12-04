@@ -80,7 +80,7 @@ impl StoreDef for CastStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == message::SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::CastAdd as i32
             && data.body.is_some()
     }
@@ -91,7 +91,7 @@ impl StoreDef for CastStoreDef {
             return false;
         }
         let data = message.data.as_ref().unwrap();
-        message.signature_scheme == message::SignatureScheme::Ed25519 as i32
+        crate::post_quantum::is_user_scheme(message.signature_scheme)
             && data.r#type == MessageType::CastRemove as i32
             && data.body.is_some()
     }

@@ -1,0 +1,40 @@
+{
+  "sampled_at_utc": "2026-12-04T05:41:03.137856+00:00",
+  "source": "85.237.203.140:3383",
+  "shards": [
+    {
+      "shard_id": 1,
+      "start_height": "52490068",
+      "end_height": "52490167",
+      "chunks": 100,
+      "messages": 18,
+      "mean": 0.18,
+      "p50": 0,
+      "p95": 1,
+      "max": 3,
+      "mean_interval_seconds": 1.2222222222222223,
+      "message_types": {
+        "MESSAGE_TYPE_CAST_ADD": 8,
+        "MESSAGE_TYPE_LINK_REMOVE": 1,
+        "MESSAGE_TYPE_LINK_ADD": 1,
+        "MESSAGE_TYPE_REACTION_ADD": 8
+      }
+    },
+    {
+      "shard_id": 2,
+      "start_height": "52453016",
+      "end_height": "52453115",
+      "chunks": 100,
+      "messages": 11,
+      "mean": 0.11,
+      "p50": 0,
+      "p95": 1,
+      "max": 1,
+      "mean_interval_seconds": 1.1111111111111112,
+      "message_types": {
+        "MESSAGE_TYPE_REACTION_ADD": 6,
+        "MESSAGE_TYPE_CAST_ADD": 5
+      }
+    }
+  ]
+}

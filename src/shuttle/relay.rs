@@ -39,12 +39,12 @@ pub async fn run(config: Config) -> Result<(), Error> {
     let (hyper, hyper_task) = publisher::create(
         Side::Hypersnap,
         &config.hypersnap,
-        state.identity(Side::Hypersnap)?,
+        state.identity(Side::Hypersnap, config.hypersnap.post_quantum)?,
     )?;
     let (snap, snap_task) = publisher::create(
         Side::Snapchain,
         &config.snapchain,
-        state.identity(Side::Snapchain)?,
+        state.identity(Side::Snapchain, false)?,
     )?;
     let config = Arc::new(config);
     let mut tasks = JoinSet::new();
@@ -471,7 +471,14 @@ fn envelope(message: Message) -> Vec<u8> {
     .encode_to_vec()
 }
 fn compatible(raw: &Message, config: &Config, side: Side) -> Option<Message> {
-    let mut message = raw.clone();
+    let mut message = if side == Side::Hypersnap {
+        crate::post_quantum::envelope::for_snapchain(raw).ok()??
+    } else {
+        if raw.signature_scheme != proto::SignatureScheme::Ed25519 as i32 {
+            return None;
+        }
+        raw.clone()
+    };
     // Preserve signed bytes verbatim. `data` is populated only so destination
     // RPC routing can read the FID when a block carried data_bytes alone.
     let data = match message.data_bytes.as_ref() {
@@ -654,6 +661,7 @@ mod tests {
             hash_scheme: proto::HashScheme::Blake3 as i32,
             signature: vec![7; 64],
             signer: vec![8; 32],
+            signature_scheme: proto::SignatureScheme::Ed25519 as i32,
             ..Default::default()
         }
     }
@@ -693,6 +701,31 @@ mod tests {
         config.network = 1;
         config.snapchain.message_types.clear();
         assert!(compatible(&original, &config, Side::Hypersnap).is_none());
+    }
+
+    #[test]
+    fn falcon_pair_relays_the_original_ed25519_envelope() {
+        let original = crate::utils::factory::messages_factory::casts::create_cast_add(
+            42,
+            "paired relay",
+            None,
+            None,
+        );
+        let key = hypersnap_falcon::keygen_from_seed([42; 32]);
+        let paired = crate::post_quantum::envelope::dual_sign(&original, &key, None).unwrap();
+        let projected = compatible(&paired, &config(), Side::Hypersnap).unwrap();
+        assert_eq!(projected, original);
+        crate::core::validations::message::validate_message(
+            &projected,
+            proto::FarcasterNetwork::Mainnet,
+            false,
+            &crate::core::util::FarcasterTime::current(),
+            crate::version::version::EngineVersion::V23,
+        )
+        .unwrap();
+        let pure = crate::post_quantum::envelope::sign(original.data.unwrap(), &key);
+        assert!(compatible(&pure, &config(), Side::Hypersnap).is_none());
+        assert!(compatible(&paired, &config(), Side::Snapchain).is_none());
     }
     #[test]
     fn gaps_forks_and_wrong_shards_never_advance_cursor() {

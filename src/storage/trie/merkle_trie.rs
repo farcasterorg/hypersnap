@@ -32,9 +32,23 @@ pub struct TrieKey {}
 impl TrieKey {
     #[inline]
     pub fn for_message(msg: &proto::Message) -> Vec<Vec<u8>> {
+        if crate::post_quantum::is_control(msg.msg_type())
+            || (matches!(msg.signature_scheme, 3 | 4)
+                && matches!(
+                    msg.msg_type(),
+                    proto::MessageType::KeyAdd | proto::MessageType::KeyRemove
+                ))
+        {
+            // Registry operations commit their resulting rows, including public-key
+            // bindings and nonces, through MergeMessageBody.post_quantum_changes.
+            return vec![];
+        }
         let mut keys = vec![];
         let mut key = Self::for_message_type(msg.fid(), msg.msg_type().into_u8());
         key.extend_from_slice(&msg.hash);
+        if matches!(msg.signature_scheme, 3 | 4) {
+            key.extend_from_slice(&crate::post_quantum::envelope::commitment(msg));
+        }
         keys.push(key);
 
         // Storage lend messages are put into the trie in 2 places, one for the lender and one for the borrower. This produces the borrower key.
@@ -43,6 +57,9 @@ impl TrieKey {
                 let mut key =
                     Self::for_message_type(lend_storage_body.to_fid, msg.msg_type().into_u8());
                 key.extend_from_slice(&msg.hash);
+                if matches!(msg.signature_scheme, 3 | 4) {
+                    key.extend_from_slice(&crate::post_quantum::envelope::commitment(msg));
+                }
                 keys.push(key);
             }
             _ => {}
@@ -162,6 +179,14 @@ impl TrieKey {
 
         match &event.body {
             Some(proto::hub_event::Body::MergeMessageBody(merge)) => {
+                for change in &merge.post_quantum_changes {
+                    if let Some(before) = &change.before {
+                        deletes.push(crate::post_quantum::registry::trie_key(before));
+                    }
+                    if let Some(after) = &change.after {
+                        inserts.push(crate::post_quantum::registry::trie_key(after));
+                    }
+                }
                 if let Some(msg) = &merge.message {
                     if let Some(record) = &merge.native_registration {
                         inserts.push(crate::native_registration::trie_key(record));

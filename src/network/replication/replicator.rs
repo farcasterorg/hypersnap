@@ -396,6 +396,8 @@ impl Replicator {
         // Handle each store type directly
         let messages = match user_message_type {
             proto::MessageType::NativeOnboard
+            | proto::MessageType::CustodyMigration
+            | proto::MessageType::CustodyRotation
             | proto::MessageType::FrameAction
             | proto::MessageType::None
             | proto::MessageType::KeyAdd
@@ -632,6 +634,7 @@ impl Replicator {
                         };
 
                         trie_messages.push(proto::ShardTrieEntryWithMessage {
+                            falcon_public_key: vec![],
                             trie_key,
                             trie_message: Some(
                                 proto::shard_trie_entry_with_message::TrieMessage::FnameTransfer(
@@ -684,12 +687,23 @@ impl Replicator {
                         };
 
                         trie_messages.push(proto::ShardTrieEntryWithMessage {
+                            falcon_public_key: vec![],
                             trie_key,
                             trie_message: Some(TrieMessage::OnChainEvent(onchain_event)),
                         });
                     }
                 }
                 (None, Some(message_type)) => {
+                    if message_type == crate::post_quantum::registry::STATE_TRIE_TYPE {
+                        let row =
+                            crate::post_quantum::registry::row_for_trie_key(&stores.db, &trie_key)?;
+                        trie_messages.push(proto::ShardTrieEntryWithMessage {
+                            trie_key,
+                            trie_message: Some(TrieMessage::PostQuantumState(row)),
+                            falcon_public_key: vec![],
+                        });
+                        continue;
+                    }
                     if message_type == proto::MessageType::NativeOnboard as u8 {
                         let record = crate::native_registration::account(
                             &stores.db,
@@ -705,13 +719,14 @@ impl Replicator {
                             ));
                         }
                         trie_messages.push(proto::ShardTrieEntryWithMessage {
+                            falcon_public_key: vec![],
                             trie_key,
                             trie_message: Some(TrieMessage::NativeRegistration(record)),
                         });
                         continue;
                     }
                     // User message
-                    let hash = rest;
+                    let hash = rest.get(..20).unwrap_or(&rest).to_vec();
                     let cache = self.build_fid_user_message_type_cache(
                         &stores,
                         height,
@@ -745,7 +760,13 @@ impl Replicator {
                         }
                     };
 
+                    let falcon_public_key = if matches!(message.signature_scheme, 3 | 4) {
+                        crate::post_quantum::registry::archived_public_key(&stores.db, &message)?
+                    } else {
+                        vec![]
+                    };
                     trie_messages.push(proto::ShardTrieEntryWithMessage {
+                        falcon_public_key,
                         trie_key,
                         trie_message: Some(TrieMessage::UserMessage(message)),
                     });

@@ -510,6 +510,16 @@ pub fn decode_message_data(
         })
         .map(|mut data| {
             crate::native_registration::normalize_data(&mut data, true);
+            if data.r#type != MessageType::CustodyMigration as i32
+                || version.is_some_and(|v| !v.is_enabled(ProtocolFeature::PostQuantumSignatures))
+            {
+                data.custody_migration_body = None;
+            }
+            if data.r#type != MessageType::CustodyRotation as i32
+                || version.is_some_and(|v| !v.is_enabled(ProtocolFeature::PostQuantumSignatures))
+            {
+                data.custody_rotation_body = None;
+            }
             data
         })
 }
@@ -521,6 +531,12 @@ fn drop_unknown_fields(bytes: &[u8], version: Option<EngineVersion>) -> Option<V
     let mut out = Vec::with_capacity(bytes.len());
     let mut dropped = false;
     for (tag, wire_type, field) in protobuf_fields(bytes, 100)? {
+        if matches!(tag, 1170 | 1171)
+            && version.is_some_and(|v| !v.is_enabled(ProtocolFeature::PostQuantumSignatures))
+        {
+            dropped = true;
+            continue;
+        }
         let mut payload = field;
         let body = (wire_type == WireType::LengthDelimited)
             .then(|| {
@@ -555,6 +571,10 @@ fn drop_unknown_fields(bytes: &[u8], version: Option<EngineVersion>) -> Option<V
 /// The same drop for a decoded `MessageData`, using the same arms: for `data` sent without
 /// `data_bytes`, and for the `data` of a block's messages.
 pub fn drop_unknown_data_fields(data: &mut MessageData, version: EngineVersion) {
+    if !version.is_enabled(ProtocolFeature::PostQuantumSignatures) {
+        data.custody_migration_body = None;
+        data.custody_rotation_body = None;
+    }
     crate::native_registration::normalize_data(data, true);
     if let Some(Body::CastAddBody(body)) = &mut data.body {
         if is_unknown_field(5, 9, Some(version)) {

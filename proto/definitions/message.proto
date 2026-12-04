@@ -54,6 +54,9 @@ message MessageData {
   // Kept outside the legacy oneof so unknown registration data cannot replace
   // a legacy cast/link body during pre-fork decoding.
   optional bytes native_onboard_body = 1160;
+  // Hypersnap custody operations, activated independently of legacy message types.
+  optional bytes custody_migration_body = 1170;
+  optional bytes custody_rotation_body = 1171;
 }
 
 /** Type of hashing scheme used to produce a digest of MessageData */
@@ -67,6 +70,68 @@ enum SignatureScheme {
   SIGNATURE_SCHEME_NONE = 0;
   SIGNATURE_SCHEME_ED25519 = 1; // Ed25519 signature (default)
   SIGNATURE_SCHEME_EIP712 = 2; // ECDSA signature using EIP-712 scheme
+  SIGNATURE_SCHEME_ED25519_FALCON512 = 3;
+  SIGNATURE_SCHEME_FALCON512 = 4;
+}
+
+// Scheme 3: signature = Ed25519(hash)[64] || encode(HyperSignatureExtension).
+// Scheme 4: signer = keccak256(Falcon public key); signature = Falcon signature.
+// Falcon signs "hypersnap-msg-v1" || data_bytes, never the 160-bit message hash.
+message HyperSignatureExtension {
+  uint32 version = 1;
+  bytes falcon_signature = 2;
+  bytes falcon_signer_key_hash = 3;
+  bytes falcon_signer_key = 4; // KEY_ADD only
+  bytes falcon_custody_signature = 5; // KEY_ADD only
+}
+
+message CustodyMigrationBody {
+  uint32 version = 1;
+  bytes falcon_custody_key = 2;
+  bytes falcon_recovery_key = 3;
+  bytes eip712_signature = 4;
+  uint32 deadline = 5;
+  uint64 nonce = 6;
+}
+
+message CustodyRotationBody {
+  uint32 version = 1;
+  bytes new_falcon_custody_key = 2;
+  bytes new_falcon_recovery_key = 3;
+  uint64 nonce = 4;
+  uint32 deadline = 5;
+  bytes new_key_signature = 7;
+}
+
+// Authenticated state rows. `kind` and `key` select a row within `fid`.
+// Replication imports only rows whose full value reproduces the committed trie leaf.
+message PostQuantumState {
+  uint64 fid = 1;
+  uint32 kind = 2;
+  bytes key = 3;
+  bytes value = 4;
+}
+message PostQuantumStateChange {
+  PostQuantumState before = 1;
+  PostQuantumState after = 2;
+}
+message FalconCustodyRecord {
+  bytes custody_key = 1;
+  bytes recovery_key = 2;
+  bytes classical_custody = 3;
+  uint64 nonce = 4;
+  uint32 signer_count = 5;
+}
+message FalconSignerRecord {
+  bytes public_key = 1;
+  bytes paired_ed25519_key = 2;
+  repeated int32 scopes = 3;
+  uint32 ttl = 4;
+  uint32 last_used_at = 5;
+  Message registration = 6;
+  bool revoked = 7;
+  uint64 request_fid = 8;
+  uint32 last_remove_nonce = 9;
 }
 
 /** Type of the MessageBody */
@@ -95,6 +160,8 @@ enum MessageType {
   MESSAGE_TYPE_CHANNEL_PIN = 20;
   MESSAGE_TYPE_CHANNEL_MODERATE = 21;
   MESSAGE_TYPE_NATIVE_ONBOARD = 160;
+  MESSAGE_TYPE_CUSTODY_MIGRATION = 170;
+  MESSAGE_TYPE_CUSTODY_ROTATION = 171;
 }
 
 /** Farcaster network the message is intended for */
@@ -374,8 +441,7 @@ message ChannelModerateBody {
   ChannelModerateAction action = 3;
 }
 
-// Native registration only. Stake and Falcon fields from pow are reserved;
-// those protocols are deliberately not enabled by this port.
+// Native registration. Stake field 6 remains reserved.
 message PowSolution {
   bytes nonce = 1;
   uint32 difficulty_bits = 2;
@@ -386,7 +452,9 @@ message HyperNativeOnboardBody {
   uint64 anchor_block_height = 3;
   bytes anchor_block_hash = 4;
   oneof gate_proof { PowSolution pow = 5; }
-  reserved 6, 7, 8;
+  reserved 6;
+  bytes falcon_custody_key = 7;
+  bytes falcon_recovery_key = 8;
 }
 message NativeRegistrationRecord {
   uint64 fid = 1;

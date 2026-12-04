@@ -9,6 +9,7 @@ pub mod key;
 pub mod link;
 pub mod message;
 pub mod reaction;
+pub mod signature_verification;
 pub mod verification;
 
 #[cfg(test)]

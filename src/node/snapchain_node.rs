@@ -129,7 +129,9 @@ impl SnapchainNode {
             }
 
             let shard = SnapchainShard::new(shard_id);
-            let ctx = SnapchainValidatorContext::new(keypair.clone());
+            let ctx = config
+                .signing_context(keypair.clone(), shard_id)
+                .expect("valid consensus signing configuration");
 
             let db = {
                 let started = Instant::now();
@@ -266,7 +268,9 @@ impl SnapchainNode {
             local_state_store,
             statsd_client.clone(),
         );
-        let ctx = SnapchainValidatorContext::new(keypair.clone());
+        let ctx = config
+            .signing_context(keypair.clone(), 0)
+            .expect("valid consensus signing configuration");
         let block_consensus_actor = MalachiteConsensusActors::create_and_start(
             ctx,
             block_validator,

@@ -55,6 +55,19 @@ use tracing::{error, info};
 const HOST_FOR_TEST: &str = "127.0.0.1";
 const BASE_PORT_FOR_TEST: u32 = 9482;
 
+#[path = "consensus_tests/falcon.rs"]
+mod falcon;
+
+#[derive(Clone, Default)]
+struct ValidatorCryptoForTest {
+    falcon_secret: Option<String>,
+    post_quantum: bool,
+    tls_handshake: libp2p_tls::HandshakePolicy,
+    // Withhold incoming votes at this height to obtain a reproducible,
+    // coordinated restart boundary without changing production scheduling.
+    stop_before_height: Option<u64>,
+}
+
 // Tracks ports already handed out by `get_available_port` within this test
 // process. Without it, two validators in the same test can rand-pick the
 // same port between this helper's drop-then-bind probe and the caller's
@@ -575,6 +588,7 @@ impl NodeForTest {
         direct_peers: Option<String>,
         chain_state: Arc<MockChainState>,
         discovery: Option<snapchain::network::discovery::Config>,
+        crypto: ValidatorCryptoForTest,
     ) -> Self {
         let statsd_client = StatsdClientWrapper::new(
             cadence::StatsdClient::builder("", cadence::NopMetricSink {}).build(),
@@ -593,6 +607,10 @@ impl NodeForTest {
         }
 
         let mut consensus_config = snapchain::consensus::consensus::Config::default();
+        consensus_config.private_key = hex::encode(keypair.secret().as_ref());
+        consensus_config.falcon_private_key = crypto.falcon_secret.clone();
+        config.post_quantum = crypto.post_quantum;
+        config.tls_handshake = crypto.tls_handshake;
         consensus_config =
             consensus_config.with((1..=num_shards).collect(), validator_sets.clone());
         if chain_state
@@ -614,7 +632,9 @@ impl NodeForTest {
         let fc_network = FarcasterNetwork::Devnet;
 
         let mut gossip = SnapchainGossip::create(
-            keypair.clone(),
+            consensus_config
+                .network_keypair(config.post_quantum)
+                .unwrap(),
             &config,
             Some(system_tx.clone()),
             false,
@@ -624,6 +644,7 @@ impl NodeForTest {
         )
         .await
         .unwrap();
+        gossip.set_consensus_validator_sets(&consensus_config);
         let gossip_tx = gossip.tx.clone();
 
         let registry = SharedRegistry::global();
@@ -829,6 +850,11 @@ impl NodeForTest {
                                         vote,
                                     )) = &message.consensus_message
                                     {
+                                        if crypto.stop_before_height.is_some_and(|limit| {
+                                            vote.height.is_some_and(|h| h.block_number >= limit)
+                                        }) {
+                                            continue;
+                                        }
                                         let mut filter = drop_filter.lock();
                                         if filter.is_some()
                                             && *filter == vote.height
@@ -1014,6 +1040,7 @@ pub struct TestNetwork {
     num_validator_nodes: u32,
     num_shards: u32,
     keypairs: Vec<Keypair>,
+    crypto: Vec<ValidatorCryptoForTest>,
     validator_sets: Vec<ValidatorSetConfig>,
     gossip_addresses: Vec<String>,
     /// Slot per validator. `None` means the validator is currently stopped or paused.
@@ -1113,6 +1140,7 @@ impl TestNetwork {
             num_validator_nodes,
             num_shards,
             keypairs,
+            crypto: vec![ValidatorCryptoForTest::default(); num_validator_nodes as usize],
             validator_sets,
             gossip_addresses: node_addresses,
             nodes: vec![],
@@ -1131,7 +1159,7 @@ impl TestNetwork {
     /// self-heal sweep code paths in `gossip.rs`. Restarts preserve the
     /// config so the cycle re-fires after each restart.
     pub fn enable_all_to_all_direct_peers(&mut self) {
-        let peer_ids: Vec<PeerId> = self.keypairs.iter().map(peer_id_from_keypair).collect();
+        let peer_ids: Vec<PeerId> = (0..self.keypairs.len()).map(|i| self.peer_id(i)).collect();
         for i in 0..self.num_validator_nodes as usize {
             let direct: String = peer_ids
                 .iter()
@@ -1146,6 +1174,19 @@ impl TestNetwork {
     /// Iterates validators that are currently running (i.e. not stopped/paused).
     fn live_nodes(&self) -> impl Iterator<Item = &NodeForTest> {
         self.nodes.iter().filter_map(|n| n.as_ref())
+    }
+
+    fn peer_id(&self, index: usize) -> PeerId {
+        if self.crypto[index].post_quantum {
+            libp2p::identity::Keypair::falcon_from_bytes(
+                &hex::decode(self.crypto[index].falcon_secret.as_ref().unwrap()).unwrap(),
+            )
+            .unwrap()
+            .public()
+            .to_peer_id()
+        } else {
+            peer_id_from_keypair(&self.keypairs[index])
+        }
     }
 
     /// First running validator — convenience for "any healthy node" reads/submissions.
@@ -1180,7 +1221,7 @@ impl TestNetwork {
                 bootstrap_peers: vec![format!(
                     "{}/p2p/{}",
                     self.gossip_addresses[seed],
-                    peer_id_from_keypair(&self.keypairs[seed])
+                    self.peer_id(seed)
                 )],
                 ..Default::default()
             }
@@ -1209,6 +1250,7 @@ impl TestNetwork {
             direct_peers,
             self.chain_state.clone(),
             self.discovery_for(index as usize),
+            self.crypto[index as usize].clone(),
         )
         .await;
         // Pad the slot vector if needed and place the node at its assigned index.
@@ -1274,6 +1316,7 @@ impl TestNetwork {
             direct_peers,
             self.chain_state.clone(),
             self.discovery_for(index),
+            self.crypto[index].clone(),
         )
         .await;
         while self.nodes.len() <= index {
@@ -1325,6 +1368,7 @@ impl TestNetwork {
             direct_peers,
             self.chain_state.clone(),
             self.discovery_for(index),
+            self.crypto[index].clone(),
         )
         .await;
         while self.nodes.len() <= index {

@@ -42,6 +42,12 @@ pub mod tests {
 
     #[async_trait]
     impl HubService for MockHubService {
+        async fn get_falcon_custody(
+            &self,
+            _: Request<FidRequest>,
+        ) -> Result<Response<FalconCustodyRecord>, Status> {
+            Err(Status::unimplemented("unused by this mock"))
+        }
         async fn get_native_account(
             &self,
             _: Request<crate::proto::NativeAccountRequest>,
@@ -1092,6 +1098,7 @@ pub mod tests {
         requester_fid_nonces.insert(8_888u64, 0u32);
 
         let response = HttpSignersByFidResponse {
+            falcon_custody: None,
             signers: Vec::<HttpSigner>::new(),
             next_page_token: None,
             gasless_signer_count: 0,

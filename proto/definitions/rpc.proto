@@ -74,6 +74,8 @@ service HubService {
   // Unified signer surface — returns both on-chain and off-chain (gasless) keys.
   rpc GetSigner(SignerRequest) returns (SignerResponse);
   rpc GetSignersByFid(SignersByFidRequest) returns (SignersByFidResponse);
+  // Current Hypersnap custody authority and its next-nonce baseline.
+  rpc GetFalconCustody(FidRequest) returns (FalconCustodyRecord);
 
   rpc GetOnChainEvents(OnChainEventRequest) returns (OnChainEventResponse);
   // Resolves the current channel registry owner address to an fid using the

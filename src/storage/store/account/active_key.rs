@@ -156,6 +156,36 @@ pub fn verify_message_signer(
         .as_ref()
         .ok_or(MessageValidationError::NoMessageData)?;
     let mut scratch = RocksDbTransactionBatch::new();
+    let now = crate::core::util::FarcasterTime::current();
+    // The caller already checked protocol activation on its own network.
+    // The message network cannot select the authorization rules (devnet admits mainnet data).
+    let version = crate::version::version::EngineVersion::V25;
+    let falcon = crate::post_quantum::registry::authenticate(
+        db,
+        &scratch,
+        message,
+        version,
+        now.to_u64(),
+        true,
+    )?;
+    if falcon {
+        if crate::post_quantum::is_control(message.msg_type())
+            || matches!(
+                message.msg_type(),
+                MessageType::KeyAdd | MessageType::KeyRemove
+            )
+        {
+            crate::post_quantum::registry::merge(
+                db,
+                onchain_event_store,
+                message,
+                &mut scratch,
+                now.to_u64(),
+                false,
+            )?;
+        }
+        return Ok(());
+    }
     match &data.body {
         Some(Body::KeyAddBody(body)) => {
             if message.signer != body.key {
@@ -234,6 +264,8 @@ mod tests {
             message: Some(proto::Message {
                 data: Some(MessageData {
                     native_onboard_body: None,
+                    custody_migration_body: None,
+                    custody_rotation_body: None,
                     r#type: MessageType::KeyAdd as i32,
                     fid: 0,
                     timestamp: 0,

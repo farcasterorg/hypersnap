@@ -1,5 +1,6 @@
 use super::consensus::ValidatorSetConfig;
 use crate::consensus::proposer::{BlockProposer, Proposer, ShardProposer};
+use crate::core::consensus_keys::ConsensusPublicKey;
 use crate::core::types::{
     Address, Height, ShardId, SnapchainShard, SnapchainValidator, SnapchainValidatorContext,
     SnapchainValidatorSet, WellFormedProposal,
@@ -9,7 +10,6 @@ use crate::storage::store::node_local_state::LocalStateStore;
 use crate::utils::statsd_wrapper::StatsdClientWrapper;
 use informalsystems_malachitebft_core_consensus::ProposedValue;
 use informalsystems_malachitebft_core_types::{Round, ValidatorSet, Validity};
-use libp2p::identity::ed25519::PublicKey;
 use std::cmp::PartialEq;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -79,11 +79,30 @@ impl StoredValidatorSet {
         for address in &config.validator_public_keys {
             let validator = SnapchainValidator::new(
                 shard_id,
-                PublicKey::try_from_bytes(&hex::decode(address).unwrap()).unwrap(),
+                ConsensusPublicKey::from_config(address).expect("valid validator key binding"),
                 None,
                 config.effective_at,
             );
-            validators.add(validator);
+            if let Some(first) = validators.validators.first() {
+                assert_eq!(
+                    first.public_key.falcon.is_some(),
+                    validator.public_key.falcon.is_some(),
+                    "a validator set must use one consensus signature scheme"
+                );
+            }
+            if let Some(falcon) = &validator.public_key.falcon {
+                assert!(
+                    validators
+                        .validators
+                        .iter()
+                        .all(|other| other.public_key.falcon.as_ref() != Some(falcon)),
+                    "duplicate Falcon identity in validator set"
+                );
+            }
+            assert!(
+                validators.add(validator),
+                "duplicate validator identity in configuration"
+            );
         }
 
         Self {

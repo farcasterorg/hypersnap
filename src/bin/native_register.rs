@@ -16,7 +16,10 @@ use snapchain::{
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:3383")]
     rpc: String,
-    /// Environment variable containing the Ethereum custody private key.
+    /// Use Falcon-512 custody (requires the Falcon protocol upgrade).
+    #[arg(long)]
+    falcon: bool,
+    /// Environment variable containing the encoded custody private key.
     #[arg(long, default_value = "HYPERSNAP_CUSTODY_PRIVATE_KEY")]
     private_key_env: String,
     #[arg(long, default_value_t = 1)]
@@ -30,13 +33,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let key = std::env::var(&args.private_key_env)
         .map_err(|_| "custody private-key environment variable is unset")?;
-    let custody: PrivateKeySigner = key.parse().map_err(|_| "invalid custody private key")?;
+    let (classical, falcon) = if args.falcon {
+        (
+            None,
+            Some(hypersnap_falcon::FalconSecretKey::from_bytes(
+                &hex::decode(key)?,
+            )?),
+        )
+    } else {
+        (
+            Some(
+                key.parse::<PrivateKeySigner>()
+                    .map_err(|_| "invalid custody private key")?,
+            ),
+            None,
+        )
+    };
+    let address: [u8; 20] = match &falcon {
+        Some(key) => key.public_key().key_id()[12..].try_into().unwrap(),
+        None => classical.as_ref().unwrap().address().into(),
+    };
     let mut rpc =
         HubServiceClient::new(tonic::transport::Endpoint::new(args.rpc)?.connect().await?);
     if let Ok(record) = rpc
         .get_native_account(proto::NativeAccountRequest {
             fid: 0,
-            custody_address: custody.address().to_vec(),
+            custody_address: address.to_vec(),
         })
         .await
     {
@@ -53,7 +75,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !(1..=256).contains(&info.min_difficulty_bits) {
         return Err("invalid registration difficulty from node".into());
     }
-    let address: [u8; 20] = custody.address().into();
     let anchor: [u8; 32] = info
         .anchor_block_hash
         .as_slice()
@@ -62,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!(
         "Mining {}-bit registration proof for {} at shard-0 block {}",
         info.min_difficulty_bits,
-        custody.address(),
+        hex::encode(address),
         info.anchor_block_height
     );
     let bits = info.min_difficulty_bits;
@@ -92,8 +113,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &anchor,
         &native::pow_gate_commitment(&nonce, bits),
     ))?;
-    let signature = custody.sign_hash_sync(&typed.eip712_signing_hash()?)?;
+    let signing_hash = typed.eip712_signing_hash()?;
+    let signature = classical
+        .as_ref()
+        .map(|custody| custody.sign_hash_sync(&signing_hash))
+        .transpose()?
+        .map(|sig| sig.as_bytes().to_vec())
+        .unwrap_or_default();
     let data = proto::MessageData {
+        custody_migration_body: None,
+        custody_rotation_body: None,
         r#type: proto::MessageType::NativeOnboard as i32,
         fid: 0,
         timestamp: FarcasterTime::current().to_u64().try_into()?,
@@ -101,8 +130,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         body: None,
         native_onboard_body: Some(
             proto::HyperNativeOnboardBody {
+                falcon_custody_key: falcon
+                    .as_ref()
+                    .map(|key| key.public_key().as_bytes().to_vec())
+                    .unwrap_or_default(),
+                falcon_recovery_key: vec![],
                 custody_address: address.to_vec(),
-                custody_signature: signature.as_bytes().to_vec(),
+                custody_signature: signature,
                 anchor_block_height: info.anchor_block_height,
                 anchor_block_hash: anchor.to_vec(),
                 gate_proof: Some(proto::hyper_native_onboard_body::GateProof::Pow(
@@ -116,12 +150,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ),
     };
     let bytes = data.encode_to_vec();
-    let message = proto::Message {
-        data: Some(data),
-        data_bytes: Some(bytes.clone()),
-        hash: snapchain::storage::util::blake3_20(&bytes).to_vec(),
-        hash_scheme: proto::HashScheme::Blake3 as i32,
-        ..Default::default()
+    let message = if let Some(key) = &falcon {
+        snapchain::post_quantum::envelope::sign(data, key)
+    } else {
+        proto::Message {
+            data: Some(data),
+            data_bytes: Some(bytes.clone()),
+            hash: snapchain::storage::util::blake3_20(&bytes).to_vec(),
+            hash_scheme: proto::HashScheme::Blake3 as i32,
+            ..Default::default()
+        }
     };
     rpc.submit_message(message).await?;
     eprintln!("Registration submitted; waiting for shard-0 inclusion");

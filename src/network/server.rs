@@ -417,6 +417,8 @@ fn signer_from_onchain_event(event: &OnChainEvent) -> Signer {
         _ => (Vec::new(), 0),
     };
     Signer {
+        falcon_public_key: vec![],
+        last_remove_nonce: None,
         source: SignerSource::Onchain as i32,
         key,
         key_type,
@@ -460,6 +462,8 @@ fn signer_from_gasless_record(
         _ => None,
     };
     Some(Signer {
+        falcon_public_key: vec![],
+        last_remove_nonce: None,
         source: SignerSource::Offchain as i32,
         key: public_key.to_vec(),
         key_type: key_add.key_type,
@@ -478,7 +482,51 @@ fn signer_from_gasless_record(
 /// Look up `(fid, signer)` across both signer indexes, on-chain first then off-chain,
 /// matching the read order in `active_key::get_active_key`. Returns `None` if the
 /// key is not active on either side.
+fn signer_from_falcon_record(
+    record: proto::FalconSignerRecord,
+    fid: u64,
+) -> Result<Signer, Status> {
+    let public = hypersnap_falcon::FalconPublicKey::from_bytes(&record.public_key)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    let data = record.registration.as_ref().and_then(|m| m.data.as_ref());
+    let nonce = data.and_then(|d| match &d.body {
+        Some(message_data::Body::KeyAddBody(b)) => Some(b.nonce),
+        _ => None,
+    });
+    let pure = record.paired_ed25519_key.is_empty();
+    let used = FarcasterTime::new(record.last_used_at as u64).to_unix_seconds();
+    Ok(Signer {
+        source: SignerSource::Offchain as i32,
+        key: if pure {
+            public.key_id().to_vec()
+        } else {
+            record.paired_ed25519_key
+        },
+        key_type: if pure { 2 } else { 1 },
+        fid,
+        added_at: data.map(|d| FarcasterTime::new(d.timestamp as u64).to_unix_seconds()),
+        last_used_at: Some(used),
+        ttl: Some(record.ttl),
+        expires_at: Some(used + u64::from(record.ttl)),
+        scopes: record.scopes,
+        request_fid: (!pure).then_some(record.request_fid),
+        nonce,
+        onchain_event: None,
+        falcon_public_key: record.public_key,
+        last_remove_nonce: Some(record.last_remove_nonce),
+    })
+}
+
 fn resolve_signer(stores: &Stores, fid: u64, public_key: &[u8]) -> Result<Option<Signer>, Status> {
+    if crate::post_quantum::registry::custody(&stores.db, &RocksDbTransactionBatch::new(), fid)
+        .map_err(signer_store_error_to_status)?
+        .is_some()
+    {
+        return crate::post_quantum::registry::resolve_signer(&stores.db, fid, public_key)
+            .map_err(signer_store_error_to_status)?
+            .map(|s| signer_from_falcon_record(s, fid))
+            .transpose();
+    }
     if let Some(event) = stores
         .onchain_event_store
         .get_active_signer(fid, public_key.to_vec(), None)
@@ -535,6 +583,22 @@ fn list_signers_for_fid(
     fid: u64,
     page_options: &PageOptions,
 ) -> Result<UnifiedSignersPage, Status> {
+    if let Some(custody) =
+        crate::post_quantum::registry::custody(&stores.db, &RocksDbTransactionBatch::new(), fid)
+            .map_err(signer_store_error_to_status)?
+    {
+        let (records, next_page_token) =
+            crate::post_quantum::registry::list_signers(&stores.db, fid, page_options)
+                .map_err(signer_store_error_to_status)?;
+        return Ok(UnifiedSignersPage {
+            signers: records
+                .into_iter()
+                .map(|s| signer_from_falcon_record(s, fid))
+                .collect::<Result<_, _>>()?,
+            next_page_token,
+            gasless_signer_count: custody.signer_count,
+        });
+    }
     let cursor: UnifiedSignerPageToken = match &page_options.page_token {
         None => UnifiedSignerPageToken::default(),
         Some(bytes) => serde_json::from_slice(bytes)
@@ -1690,6 +1754,20 @@ impl MyHubService {
 
 #[tonic::async_trait]
 impl HubService for MyHubService {
+    async fn get_falcon_custody(
+        &self,
+        request: Request<proto::FidRequest>,
+    ) -> Result<Response<proto::FalconCustodyRecord>, Status> {
+        let fid = request.into_inner().fid;
+        let record = crate::post_quantum::registry::custody(
+            &self.block_stores.db,
+            &RocksDbTransactionBatch::new(),
+            fid,
+        )
+        .map_err(signer_store_error_to_status)?
+        .ok_or_else(|| Status::not_found("FID has no Falcon custody"))?;
+        Ok(Response::new(record))
+    }
     async fn get_native_account(
         &self,
         request: Request<proto::NativeAccountRequest>,
@@ -2558,12 +2636,19 @@ impl HubService for MyHubService {
         &self,
         request: Request<Message>,
     ) -> Result<Response<ValidationResponse>, Status> {
-        let request = request.into_inner();
+        use prost::Message as _;
+        let mut request = request.into_inner();
+        if request.data.is_none() {
+            request.data = request
+                .data_bytes
+                .as_deref()
+                .and_then(|bytes| proto::MessageData::decode(bytes).ok());
+        }
         let stores = self.get_stores_for(request.fid())?;
         let is_pro_user = stores
             .is_pro_user(request.fid(), &FarcasterTime::current())
             .map_err(|err| Status::from_error(Box::new(err)))?;
-        let result = validations::message::validate_message(
+        let mut result = validations::message::validate_message(
             &request,
             self.network,
             is_pro_user,
@@ -2571,6 +2656,36 @@ impl HubService for MyHubService {
             EngineVersion::current(self.network),
         )
         .map_or_else(|_| false, |_| true);
+
+        if result
+            && EngineVersion::current(self.network)
+                .is_enabled(ProtocolFeature::PostQuantumSignatures)
+            && request.msg_type() != proto::MessageType::NativeOnboard
+        {
+            let route = crate::mempool::routing::route_message(
+                &self.message_router,
+                &request,
+                self.num_shards,
+                EngineVersion::current(self.network),
+            );
+            let (db, onchain) = if route == 0 {
+                (
+                    &self.block_stores.db,
+                    &self.block_stores.onchain_event_store,
+                )
+            } else {
+                (&stores.db, &stores.onchain_event_store)
+            };
+            result = crate::post_quantum::registry::validate_authorization(
+                db,
+                onchain,
+                &request,
+                EngineVersion::current(self.network),
+                FarcasterTime::current().to_u64(),
+                route != 0,
+            )
+            .is_ok();
+        }
 
         Ok(Response::new(ValidationResponse {
             valid: result,
@@ -3346,6 +3461,12 @@ impl HubService for MyHubService {
         }
 
         Ok(Response::new(SignersByFidResponse {
+            falcon_custody: crate::post_quantum::registry::custody(
+                &self.block_stores.db,
+                &nonce_txn,
+                fid,
+            )
+            .map_err(signer_store_error_to_status)?,
             signers: page.signers,
             next_page_token: page.next_page_token,
             gasless_signer_count: page.gasless_signer_count,

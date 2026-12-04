@@ -802,7 +802,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     let gossip_result = SnapchainGossip::create(
-        keypair.clone(),
+        app_config
+            .consensus
+            .network_keypair(gossip_config.post_quantum)
+            .map_err(std::io::Error::other)?,
         &gossip_config,
         Some(system_tx.clone()),
         read_node,
@@ -829,6 +832,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     .into_keys()
     .collect();
     gossip.set_validator_peers(validator_peers);
+    gossip.set_consensus_validator_sets(&app_config.consensus);
     let local_peer_id = gossip.swarm.local_peer_id().clone();
     let read_or_validator = if read_node { "read" } else { "validator" };
     info!(

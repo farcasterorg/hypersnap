@@ -53,6 +53,8 @@ pub fn route_message(
     // block-ts), not here.
     match message.msg_type() {
         MessageType::NativeOnboard
+        | MessageType::CustodyMigration
+        | MessageType::CustodyRotation
         | MessageType::LendStorage
         | MessageType::KeyAdd
         | MessageType::KeyRemove
