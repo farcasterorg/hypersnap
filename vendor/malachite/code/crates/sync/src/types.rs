@@ -44,10 +44,30 @@ pub enum Request<Ctx: Context> {
     VoteSetRequest(VoteSetRequest<Ctx>),
 }
 
+impl<Ctx: Context> Request<Ctx> {
+    /// The height this request concerns.
+    pub fn height(&self) -> Ctx::Height {
+        match self {
+            Request::ValueRequest(request) => request.height,
+            Request::VoteSetRequest(request) => request.height,
+        }
+    }
+}
+
 #[derive_where(Clone, Debug, PartialEq, Eq)]
 pub enum Response<Ctx: Context> {
     ValueResponse(ValueResponse<Ctx>),
     VoteSetResponse(VoteSetResponse<Ctx>),
+}
+
+impl<Ctx: Context> Response<Ctx> {
+    /// The height this response concerns.
+    pub fn height(&self) -> Ctx::Height {
+        match self {
+            Response::ValueResponse(response) => response.height,
+            Response::VoteSetResponse(response) => response.height,
+        }
+    }
 }
 
 #[derive_where(Clone, Debug, PartialEq, Eq)]

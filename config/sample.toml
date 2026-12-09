@@ -23,6 +23,10 @@ address = "/ip4/0.0.0.0/udp/3382/quic-v1"
 [consensus]
 shard_ids = [1, 2]
 num_shards = 2
+# Number of heights to fetch in parallel when catching up. 0 = disabled (one height at a time).
+# sync_window = 16
+# Maximum number of outstanding sync requests per peer. 0 = unlimited.
+# sync_max_per_peer = 4
 
 [hyper]
 enabled = true

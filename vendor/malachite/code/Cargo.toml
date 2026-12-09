@@ -167,3 +167,8 @@ toml               = "0.8.19"
 tracing            = "0.1.41"
 tracing-appender   = "0.2.3"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
+
+[patch.crates-io]
+# hypersnap pins libp2p-scatter to its in-tree compatibility patch; the vendored
+# workspace needs the same patch so its crates (network, test app) build and test.
+libp2p-scatter = { path = "../../libp2p-scatter" }

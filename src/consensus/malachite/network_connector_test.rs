@@ -3,6 +3,7 @@ use super::snapchain_codec::SnapchainCodec;
 use crate::core::types::SnapchainValidatorContext;
 use crate::proto::{Height, StatusMessage};
 use crate::storage::store::test_helper;
+use crate::utils::statsd_wrapper::StatsdClientWrapper;
 use bytes::Bytes;
 use informalsystems_malachitebft_engine::network::{NetworkEvent, NetworkMsg};
 use informalsystems_malachitebft_network::{Channel, Event, PeerId, PeerIdExt};
@@ -449,6 +450,377 @@ async fn reproposal_requests_old_round_proof_from_other_peers_when_proposer_is_o
         ["vote", "proposal"],
         "re-evaluate the header after its proof arrives"
     );
+    network.stop(None);
+    observer.stop(None);
+    mock.abort();
+}
+
+/// Records every emitted metric line so tests can assert on gauges and
+/// counters exactly as the connector reports them.
+#[derive(Clone, Default)]
+struct CapturingSink(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl cadence::MetricSink for CapturingSink {
+    fn emit(&self, metric: &str) -> std::io::Result<usize> {
+        self.0.lock().unwrap().push(metric.to_string());
+        Ok(metric.len())
+    }
+}
+
+/// All values reported for a metric name, in emission order. Lines look like
+/// `name:value|g` (gauges) and `name:value|c|#shard:N` (tagged counts).
+fn metric_values(sink: &CapturingSink, name: &str) -> Vec<u64> {
+    let lines = sink.0.lock().unwrap();
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix(name))
+        .filter_map(|rest| rest.trim_start_matches(':').split('|').next())
+        .filter_map(|value| value.parse().ok())
+        .collect()
+}
+
+/// Collects forwarded events until the next status marker arrives. The
+/// connector is a single actor, so everything sent before the marker has been
+/// processed and forwarded (or dropped) by the time the marker shows up.
+async fn events_before_next_status(
+    receiver: &mut mpsc::UnboundedReceiver<Observed>,
+) -> Vec<Observed> {
+    let mut events = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("no status marker forwarded")
+            .expect("observer stopped")
+        {
+            Observed::Status(_, _) => return events,
+            other => events.push(other),
+        }
+    }
+}
+
+#[tokio::test]
+async fn timeout_notifications_drain_pending_outbound_and_ignore_late_responses() {
+    use informalsystems_malachitebft_codec::Codec;
+    use informalsystems_malachitebft_sync as sync;
+
+    const GAUGE: &str = "sync.pending_outbound_requests";
+    const N: usize = 3;
+
+    // One connected peer only: vote set requests fan out recovery requests to
+    // other connected peers, so a single peer keeps every mock id 1:1 with a
+    // primary request. Value requests avoid the fan-out entirely.
+    let peer = PeerId::from_libp2p(&libp2p::PeerId::random());
+    let peers = [peer];
+    let (gossip_tx, mut gossip_rx) = mpsc::channel(16);
+    let (ids_tx, mut ids_rx) = mpsc::unbounded_channel();
+    let mock = tokio::spawn(async move {
+        let mut rpc = sync::Behaviour::default();
+        while let Some(event) = gossip_rx.recv().await {
+            if let crate::network::gossip::GossipEvent::SyncRequest(peer, _request, ack) = event {
+                let id = rpc.send_request(peer.to_libp2p(), Bytes::new());
+                ack.send(id).unwrap();
+                ids_tx.send(id).unwrap();
+            }
+        }
+    });
+
+    let sink = CapturingSink::default();
+    let statsd = StatsdClientWrapper::new(
+        cadence::StatsdClient::builder("", sink.clone()).build(),
+        true,
+    );
+
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let (observer, _) = Actor::spawn(None, Observer, observed_tx).await.unwrap();
+    let network = MalachiteNetworkConnector::spawn(
+        SnapchainCodec,
+        NetworkConnectorArgs {
+            gossip_tx,
+            peer_id: PeerId::from_libp2p(&libp2p::PeerId::random()),
+            statsd,
+            sync_peers: Some(peers.iter().copied().collect()),
+            participation: None,
+        },
+    )
+    .await
+    .unwrap();
+    network
+        .cast(NetworkMsg::Subscribe(Box::new(observer.clone())))
+        .unwrap();
+    for peer in &peers {
+        network
+            .cast(NetworkMsg::NewEvent(Event::PeerConnected(*peer)))
+            .unwrap();
+    }
+    // Flush the connect events so later drains only see what the assertions
+    // care about.
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peers[0], peers[0])))
+        .unwrap();
+    events_before_next_status(&mut observed_rx).await;
+
+    // Insert N outbound requests. Every insert re-emits the pending gauge, so
+    // the ramp ends at N.
+    let height = Height::new(1, 100);
+    let mut sync_ids = Vec::new();
+    let mut libp2p_ids = Vec::new();
+    for _ in 0..N {
+        let (ack, receipt) = tokio::sync::oneshot::channel();
+        network
+            .cast(NetworkMsg::OutgoingRequest(
+                peer,
+                // Value requests only: vote set requests would trigger the
+                // connector's recovery fan-out and muddy the id bookkeeping.
+                sync::Request::ValueRequest(sync::ValueRequest::new(height)),
+                ack.into(),
+            ))
+            .unwrap();
+        sync_ids.push(
+            tokio::time::timeout(Duration::from_secs(2), receipt)
+                .await
+                .expect("connector did not acknowledge the request")
+                .expect("request dropped before dispatch"),
+        );
+        libp2p_ids.push(
+            tokio::time::timeout(Duration::from_secs(2), ids_rx.recv())
+                .await
+                .expect("mock did not assign an id")
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        metric_values(&sink, GAUGE),
+        vec![1, 2, 3],
+        "gauge ramps with each inserted request"
+    );
+
+    // Deliver N timeout notifications, mirroring the engine's request timers.
+    for sync_id in &sync_ids {
+        network
+            .cast(NetworkMsg::OutgoingRequestTimedOut(sync_id.clone()))
+            .unwrap();
+    }
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peers[0], peers[0])))
+        .unwrap();
+    let events = events_before_next_status(&mut observed_rx).await;
+    assert!(
+        events.is_empty(),
+        "timeouts must not forward anything, got {events:?}"
+    );
+    assert_eq!(
+        metric_values(&sink, GAUGE).last(),
+        Some(&0),
+        "N timeouts must drain outbound_requests back to baseline"
+    );
+
+    // A late response for every dead id must change nothing: not forwarded,
+    // not counted, and the gauge must stay at baseline.
+    for id in libp2p_ids.iter() {
+        let response: sync::Response<SnapchainValidatorContext> =
+            sync::Response::VoteSetResponse(sync::VoteSetResponse::new(
+                height,
+                informalsystems_malachitebft_core_types::Round::new(1),
+                informalsystems_malachitebft_core_types::VoteSet::new(vec![]),
+            ));
+        network
+            .cast(NetworkMsg::NewEvent(Event::Sync(
+                sync::RawMessage::Response {
+                    request_id: *id,
+                    peer,
+                    body: SnapchainCodec.encode(&response).unwrap(),
+                },
+            )))
+            .unwrap();
+    }
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peers[0], peers[0])))
+        .unwrap();
+    let events = events_before_next_status(&mut observed_rx).await;
+    assert!(
+        events.is_empty(),
+        "late responses for dead ids must be dropped, got {events:?}"
+    );
+    assert_eq!(
+        metric_values(&sink, GAUGE).last(),
+        Some(&0),
+        "late responses must not resurrect pending state"
+    );
+    assert!(
+        metric_values(&sink, "sync.response_received").is_empty(),
+        "late responses for dead ids must not be counted"
+    );
+
+    network.stop(None);
+    observer.stop(None);
+    mock.abort();
+}
+
+#[tokio::test]
+async fn outbound_failure_cleanup_leaves_live_requests_working() {
+    use informalsystems_malachitebft_codec::Codec;
+    use informalsystems_malachitebft_sync as sync;
+
+    const GAUGE: &str = "sync.pending_outbound_requests";
+
+    // One connected peer only, so the vote-set recovery fan-out has no other
+    // peer to target and every mock id is 1:1 with a primary request.
+    let peer = PeerId::from_libp2p(&libp2p::PeerId::random());
+    let peers = [peer];
+    let (gossip_tx, mut gossip_rx) = mpsc::channel(16);
+    let (ids_tx, mut ids_rx) = mpsc::unbounded_channel();
+    let mock = tokio::spawn(async move {
+        let mut rpc = sync::Behaviour::default();
+        while let Some(event) = gossip_rx.recv().await {
+            if let crate::network::gossip::GossipEvent::SyncRequest(peer, _request, ack) = event {
+                let id = rpc.send_request(peer.to_libp2p(), Bytes::new());
+                ack.send(id).unwrap();
+                ids_tx.send(id).unwrap();
+            }
+        }
+    });
+
+    let sink = CapturingSink::default();
+    let statsd = StatsdClientWrapper::new(
+        cadence::StatsdClient::builder("", sink.clone()).build(),
+        true,
+    );
+
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let (observer, _) = Actor::spawn(None, Observer, observed_tx).await.unwrap();
+    let network = MalachiteNetworkConnector::spawn(
+        SnapchainCodec,
+        NetworkConnectorArgs {
+            gossip_tx,
+            peer_id: PeerId::from_libp2p(&libp2p::PeerId::random()),
+            statsd,
+            sync_peers: Some(peers.iter().copied().collect()),
+            participation: None,
+        },
+    )
+    .await
+    .unwrap();
+    network
+        .cast(NetworkMsg::Subscribe(Box::new(observer.clone())))
+        .unwrap();
+    for peer in &peers {
+        network
+            .cast(NetworkMsg::NewEvent(Event::PeerConnected(*peer)))
+            .unwrap();
+    }
+    // Flush the connect events so later drains only see what the assertions
+    // care about.
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peer, peer)))
+        .unwrap();
+    events_before_next_status(&mut observed_rx).await;
+
+    let height = Height::new(1, 100);
+    let send_request = || {
+        let (ack, receipt) = tokio::sync::oneshot::channel();
+        network
+            .cast(NetworkMsg::OutgoingRequest(
+                peer,
+                // Value requests only: vote set requests would trigger the
+                // connector's recovery fan-out and muddy the id bookkeeping.
+                sync::Request::ValueRequest(sync::ValueRequest::new(height)),
+                ack.into(),
+            ))
+            .unwrap();
+        receipt
+    };
+    let receipt_failed = send_request();
+    let receipt_live = send_request();
+    let _failed_id = tokio::time::timeout(Duration::from_secs(2), receipt_failed)
+        .await
+        .expect("connector did not acknowledge the failed request")
+        .unwrap();
+    let live_id = tokio::time::timeout(Duration::from_secs(2), receipt_live)
+        .await
+        .expect("connector did not acknowledge the live request")
+        .unwrap();
+    let libp2p_ids = [
+        tokio::time::timeout(Duration::from_secs(2), ids_rx.recv())
+            .await
+            .expect("mock did not assign an id")
+            .unwrap(),
+        tokio::time::timeout(Duration::from_secs(2), ids_rx.recv())
+            .await
+            .expect("mock did not assign an id")
+            .unwrap(),
+    ];
+    assert_eq!(metric_values(&sink, GAUGE), vec![1, 2]);
+
+    // The first request fails to send. The gossip layer warns and notifies;
+    // the connector must drop the entry immediately instead of waiting for
+    // the engine-side timeout.
+    network
+        .cast(NetworkMsg::NewEvent(Event::SyncOutboundFailure(
+            peer,
+            libp2p_ids[0],
+        )))
+        .unwrap();
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peer, peer)))
+        .unwrap();
+    let events = events_before_next_status(&mut observed_rx).await;
+    assert!(
+        events.is_empty(),
+        "the failed request must not forward anything, got {events:?}"
+    );
+    assert_eq!(
+        metric_values(&sink, GAUGE).last(),
+        Some(&1),
+        "send failure must clean its pending entry"
+    );
+
+    // A late response for the failed id changes nothing...
+    let response: sync::Response<SnapchainValidatorContext> =
+        sync::Response::VoteSetResponse(sync::VoteSetResponse::new(
+            height,
+            informalsystems_malachitebft_core_types::Round::new(1),
+            informalsystems_malachitebft_core_types::VoteSet::new(vec![]),
+        ));
+    network
+        .cast(NetworkMsg::NewEvent(Event::Sync(
+            sync::RawMessage::Response {
+                request_id: libp2p_ids[0],
+                peer,
+                body: SnapchainCodec.encode(&response).unwrap(),
+            },
+        )))
+        .unwrap();
+
+    // ...while the live request still forwards its response.
+    network
+        .cast(NetworkMsg::NewEvent(Event::Sync(
+            sync::RawMessage::Response {
+                request_id: libp2p_ids[1],
+                peer,
+                body: SnapchainCodec.encode(&response).unwrap(),
+            },
+        )))
+        .unwrap();
+    network
+        .cast(NetworkMsg::NewEvent(relayed_status(peer, peer)))
+        .unwrap();
+    let events = events_before_next_status(&mut observed_rx).await;
+    assert_eq!(
+        events,
+        vec![Observed::Response(live_id, peer, response)],
+        "exactly the live response is forwarded; the dead one is dropped"
+    );
+    assert_eq!(
+        metric_values(&sink, GAUGE).last(),
+        Some(&0),
+        "live response cleanup returns the gauge to baseline"
+    );
+    assert_eq!(
+        metric_values(&sink, "sync.response_received"),
+        vec![1],
+        "only the live response is counted"
+    );
+
     network.stop(None);
     observer.stop(None);
     mock.abort();

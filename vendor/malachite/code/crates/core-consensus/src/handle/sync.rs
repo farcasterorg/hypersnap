@@ -34,6 +34,14 @@ where
         return Err(Error::InvalidCertificate(certificate, e));
     }
 
+    // A certificate for a height we have not reached yet is buffered and replayed
+    // when that height starts. Buffered certificates verify twice (arrival and
+    // replay); the cost is acceptable.
+    if certificate.height > state.driver.height() {
+        state.buffer_input(certificate.height, Input::CommitCertificate(certificate));
+        return Ok(());
+    }
+
     apply_driver_input(
         co,
         state,

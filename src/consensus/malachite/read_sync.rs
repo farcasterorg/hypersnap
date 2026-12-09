@@ -616,7 +616,7 @@ impl Actor for ReadSync {
         let rng = Box::new(rand::rngs::StdRng::from_entropy());
 
         Ok(State {
-            sync: sync::State::new(rng),
+            sync: sync::State::new(rng, sync::SyncParams::default()),
             timers: Timers::new(Box::new(myself.clone())),
             inflight: HashMap::new(),
             connected_peers: HashSet::new(),

@@ -322,6 +322,23 @@ pub struct MempoolConfig {
     pub gossip_batch_size: usize,
 }
 
+/// How peers are selected when filling the sync window
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FetchPolicy {
+    /// Round-robin over eligible peers, respecting the per-peer outstanding cap
+    #[default]
+    Fair,
+}
+
+fn default_sync_window() -> usize {
+    0
+}
+
+fn default_sync_max_per_peer() -> usize {
+    2
+}
+
 /// ValueSync configuration options
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ValueSyncConfig {
@@ -335,6 +352,20 @@ pub struct ValueSyncConfig {
     /// Timeout duration for sync requests
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
+
+    /// Number of heights to request in parallel when catching up.
+    /// `0` disables windowed sync and falls back to one request at a time.
+    #[serde(default = "default_sync_window")]
+    pub window: usize,
+
+    /// Maximum number of outstanding value requests per peer.
+    /// `0` means unlimited.
+    #[serde(default = "default_sync_max_per_peer")]
+    pub max_per_peer: usize,
+
+    /// How peers are selected when filling the sync window
+    #[serde(default)]
+    pub fetch_policy: FetchPolicy,
 }
 
 impl Default for ValueSyncConfig {
@@ -343,6 +374,9 @@ impl Default for ValueSyncConfig {
             enabled: true,
             status_update_interval: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
+            window: default_sync_window(),
+            max_per_peer: default_sync_max_per_peer(),
+            fetch_policy: FetchPolicy::default(),
         }
     }
 }
