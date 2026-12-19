@@ -33,6 +33,144 @@ mod tests {
     use informalsystems_malachitebft_core_types::Round;
     use prost::Message;
 
+    /// Follows of native accounts on both sides of `link_target_activation_heights`.
+    mod link_target_activation {
+        use super::*;
+        use crate::native_registration::{Config, FidEncodingScope, FIRST_NATIVE_FID};
+        use crate::proto::shard_trie_entry_with_message::TrieMessage;
+        use crate::storage::db::RocksDB;
+        use crate::storage::store::account::MergeContext;
+        use crate::storage::trie::merkle_trie::TrieKey;
+        use std::sync::Arc;
+
+        fn config(link_height: u64) -> Config {
+            Config {
+                activation_heights: [("0".into(), 1), ("1".into(), 1)].into(),
+                link_target_activation_heights: [("1".into(), link_height)].into(),
+                ..Default::default()
+            }
+        }
+
+        async fn engine(link_height: u64) -> (ShardEngine, Arc<RocksDB>, [tempfile::TempDir; 2]) {
+            let (engine, dir) = test_helper::new_engine().await;
+            let shard_zero = tempfile::TempDir::new().unwrap();
+            let authority = RocksDB::new(shard_zero.path().join("shard0").to_str().unwrap());
+            authority.open().unwrap();
+            let authority = Arc::new(authority);
+            let engine = engine.with_native_registration(config(link_height), authority.clone());
+            (engine, authority, [dir, shard_zero])
+        }
+
+        /// Follows of three native accounts, oldest first.
+        fn follows() -> [proto::Message; 3] {
+            let now = FarcasterTime::current().to_u64() as u32;
+            [0, 1, 2].map(|i| {
+                messages_factory::links::create_link_add(
+                    FID_FOR_TEST,
+                    "follow",
+                    FIRST_NATIVE_FID + i,
+                    Some(now - 10 + i as u32),
+                    Some(&test_helper::default_signer()),
+                )
+            })
+        }
+
+        #[tokio::test]
+        async fn follows_stop_replacing_each_other_at_the_activation_height() {
+            let (mut engine, authority, _dirs) = engine(u64::MAX).await;
+            register_user(
+                FID_FOR_TEST,
+                test_helper::default_signer(),
+                test_helper::default_custody_address(),
+                &mut engine,
+            )
+            .await;
+            let activation = engine.get_confirmed_height().block_number + 3;
+            let mut engine = engine.with_native_registration(config(activation), authority);
+            let [x, y, z] = follows();
+
+            commit_message(&mut engine, &x).await;
+            commit_message(&mut engine, &y).await;
+            assert!(!test_helper::message_exists_in_trie(&mut engine, &x));
+
+            commit_message(&mut engine, &z).await;
+            assert_eq!(engine.get_confirmed_height().block_number, activation);
+            assert!(test_helper::message_exists_in_trie(&mut engine, &y));
+
+            let unfollow_z = messages_factory::links::create_link_remove(
+                FID_FOR_TEST,
+                "follow",
+                FIRST_NATIVE_FID + 2,
+                Some(z.data.as_ref().unwrap().timestamp + 1),
+                Some(&test_helper::default_signer()),
+            );
+            commit_message(&mut engine, &unfollow_z).await;
+            assert!(test_helper::message_exists_in_trie(&mut engine, &y));
+            assert!(!test_helper::message_exists_in_trie(&mut engine, &z));
+
+            // A node that replays the chain from its first block crosses the boundary at the
+            // same height and reaches the same root.
+            let (mut replayed, _authority, _replay_dirs) = self::engine(activation).await;
+            let chunks = engine
+                .get_stores()
+                .shard_store
+                .get_shard_chunks(1, None)
+                .unwrap();
+            assert_eq!(chunks.len() as u64, activation + 1);
+            for chunk in &chunks {
+                replayed.commit_shard_chunk(chunk).await;
+                assert_eq!(
+                    replayed.trie_root_hash(),
+                    chunk.header.as_ref().unwrap().shard_root
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn restored_follows_merge_like_replayed_follows() {
+            let [x, y, z] = follows();
+            // (snapshot, snapshot past activation, next block past activation, replaced by z)
+            for (snapshot, restore_full, merge_full, replaced) in [
+                (vec![&y], false, false, vec![y.clone()]),
+                (vec![&y], false, true, vec![]),
+                (vec![&x, &y], true, true, vec![]),
+            ] {
+                let (engine, _authority, _dirs) = engine(u64::MAX).await;
+                let mut txn = RocksDbTransactionBatch::new();
+                for message in &snapshot {
+                    let entry = proto::ShardTrieEntryWithMessage {
+                        trie_key: TrieKey::for_message(message)[0].clone(),
+                        trie_message: Some(TrieMessage::UserMessage((*message).clone())),
+                    };
+                    engine
+                        .replay_replicator_message(&mut txn, &entry, true, restore_full)
+                        .unwrap();
+                }
+                engine.db.commit(txn).unwrap();
+
+                let _scope = FidEncodingScope::enter(true, merge_full);
+                let event = engine
+                    .get_stores()
+                    .link_store
+                    .merge(
+                        &z,
+                        &mut RocksDbTransactionBatch::new(),
+                        &MergeContext {
+                            version: EngineVersion::V23,
+                        },
+                    )
+                    .unwrap();
+                let Some(proto::hub_event::Body::MergeMessageBody(body)) = event.body else {
+                    panic!("expected a merge event");
+                };
+                assert_eq!(
+                    body.deleted_messages, replaced,
+                    "restore_full={restore_full} merge_full={merge_full}"
+                );
+            }
+        }
+    }
+
     /// Certified chunks that depend on shard-zero events, across waits, restarts and torn
     /// commits. Every case must converge to the same certified height as the node that produced
     /// the chunk, with its storage-lending event applied exactly once.

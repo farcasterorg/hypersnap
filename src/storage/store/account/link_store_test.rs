@@ -2753,4 +2753,217 @@ mod tests {
             "expected link-type-invalid error"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Native (64-bit) targets, around `link_target_activation_heights`
+    // ------------------------------------------------------------------
+
+    use crate::native_registration::{FidEncodingScope, FIRST_NATIVE_FID};
+
+    const NATIVE_X: u64 = FIRST_NATIVE_FID;
+    const NATIVE_Y: u64 = FIRST_NATIVE_FID + 137;
+
+    fn before_activation() -> FidEncodingScope {
+        FidEncodingScope::enter(true, false)
+    }
+
+    fn after_activation() -> FidEncodingScope {
+        FidEncodingScope::enter(true, true)
+    }
+
+    fn follow(target: u64, timestamp: u32) -> message::Message {
+        messages_factory::links::create_link_add(
+            FID_FOR_TEST,
+            LINK_TYPE_FOLLOW,
+            target,
+            Some(timestamp),
+            None,
+        )
+    }
+
+    fn unfollow(target: u64, timestamp: u32) -> message::Message {
+        messages_factory::links::create_link_remove(
+            FID_FOR_TEST,
+            LINK_TYPE_FOLLOW,
+            target,
+            Some(timestamp),
+            None,
+        )
+    }
+
+    /// Reads the way the API does: outside any execution scope.
+    fn stored_follow(store: &Store<LinkStore>, target: u64) -> Option<message::Message> {
+        LinkStore::get_link_add(
+            store,
+            FID_FOR_TEST,
+            LINK_TYPE_FOLLOW.to_string(),
+            Some(Target::TargetFid(target)),
+        )
+        .unwrap()
+    }
+
+    fn stored_unfollow(store: &Store<LinkStore>, target: u64) -> Option<message::Message> {
+        LinkStore::get_link_remove(
+            store,
+            FID_FOR_TEST,
+            LINK_TYPE_FOLLOW.to_string(),
+            Some(Target::TargetFid(target)),
+        )
+        .unwrap()
+    }
+
+    /// The raw value of the slot all native follows shared before activation.
+    fn shared_follow_slot(db: &RocksDB) -> Option<Vec<u8>> {
+        let _scope = before_activation();
+        db.get(&LinkStore::make_add_key(&follow(NATIVE_X, 1)).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn native_targets_replace_each_other_before_activation() {
+        let (store, db, _dir) = create_test_store();
+        let (x, y) = (follow(NATIVE_X, 100), follow(NATIVE_Y, 101));
+        {
+            let _scope = before_activation();
+            merge_message_success(&store, &db, &x);
+            // Replay of these blocks must keep evicting, or their roots change.
+            merge_message_with_conflicts(&store, &db, &y, vec![x]);
+        }
+        // Reads are already correct: only the surviving target is reported.
+        assert_eq!(stored_follow(&store, NATIVE_Y), Some(y));
+        assert_eq!(stored_follow(&store, NATIVE_X), None);
+        assert_eq!(stored_follow(&store, 9_999_999_999), None);
+    }
+
+    #[test]
+    fn native_targets_are_independent_after_activation() {
+        let (store, db, _dir) = create_test_store();
+        let _scope = after_activation();
+        let (x, y) = (follow(NATIVE_X, 100), follow(NATIVE_Y, 101));
+        merge_message_success(&store, &db, &x);
+        merge_message_success(&store, &db, &y);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(x.clone()));
+        assert_eq!(stored_follow(&store, NATIVE_Y), Some(y.clone()));
+
+        let remove_y = unfollow(NATIVE_Y, 102);
+        merge_message_with_conflicts(&store, &db, &remove_y, vec![y]);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(x));
+        assert_eq!(stored_follow(&store, NATIVE_Y), None);
+        assert_eq!(stored_unfollow(&store, NATIVE_Y), Some(remove_y));
+        assert_eq!(shared_follow_slot(&db), None);
+    }
+
+    #[test]
+    fn shared_slot_follow_survives_other_targets_and_hands_over_to_its_own_key() {
+        let (store, db, _dir) = create_test_store();
+        let (x, y) = (follow(NATIVE_X, 100), follow(NATIVE_Y, 101));
+        {
+            let _scope = before_activation();
+            merge_message_success(&store, &db, &x);
+        }
+        let _scope = after_activation();
+        // Adding and removing Y must not touch X, which still sits in the shared slot.
+        merge_message_success(&store, &db, &y);
+        merge_message_with_conflicts(&store, &db, &unfollow(NATIVE_Y, 102), vec![y]);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(x.clone()));
+        assert!(shared_follow_slot(&db).is_some());
+
+        // X itself is still ordered against the message in the shared slot.
+        merge_message_failure(
+            &store,
+            &x,
+            "bad_request.duplicate",
+            "message has already been merged",
+        );
+        merge_message_failure(
+            &store,
+            &follow(NATIVE_X, 99),
+            "bad_request.conflict",
+            "message conflicts with a more recent add",
+        );
+
+        let newer = follow(NATIVE_X, 103);
+        merge_message_with_conflicts(&store, &db, &newer, vec![x]);
+        assert_eq!(shared_follow_slot(&db), None);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(newer));
+    }
+
+    #[test]
+    fn shared_slot_unfollow_still_blocks_only_its_own_target() {
+        let (store, db, _dir) = create_test_store();
+        let remove_x = unfollow(NATIVE_X, 100);
+        {
+            let _scope = before_activation();
+            merge_message_success(&store, &db, &remove_x);
+        }
+        let _scope = after_activation();
+        merge_message_failure(
+            &store,
+            &follow(NATIVE_X, 99),
+            "bad_request.conflict",
+            "message conflicts with a more recent remove",
+        );
+        // Older than X's remove, but about another account.
+        merge_message_success(&store, &db, &follow(NATIVE_Y, 99));
+        merge_message_with_conflicts(&store, &db, &follow(NATIVE_X, 101), vec![remove_x]);
+        assert_eq!(stored_unfollow(&store, NATIVE_X), None);
+    }
+
+    #[test]
+    fn revoking_a_native_follow_clears_only_its_own_slot() {
+        let (store, db, _dir) = create_test_store();
+        let (x, y) = (follow(NATIVE_X, 100), follow(NATIVE_Y, 101));
+        {
+            let _scope = before_activation();
+            merge_message_success(&store, &db, &x);
+        }
+        let _scope = after_activation();
+        merge_message_success(&store, &db, &y);
+        revoke_message_success(&store, &db, &y);
+        assert_eq!(stored_follow(&store, NATIVE_Y), None);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(x.clone()));
+        revoke_message_success(&store, &db, &x);
+        assert_eq!(stored_follow(&store, NATIVE_X), None);
+        assert_eq!(shared_follow_slot(&db), None);
+    }
+
+    #[test]
+    fn compaction_drops_only_unlisted_native_targets() {
+        let (store, db, _dir) = create_test_store();
+        let (x, y) = (follow(NATIVE_X, 100), follow(NATIVE_Y, 101));
+        {
+            let _scope = before_activation();
+            merge_message_success(&store, &db, &x);
+        }
+        let _scope = after_activation();
+        merge_message_success(&store, &db, &y);
+        let keep_x = messages_factory::links::create_link_compact_state(
+            FID_FOR_TEST,
+            LINK_TYPE_FOLLOW,
+            vec![NATIVE_X],
+            Some(200),
+            None,
+        );
+        merge_compact_state_with_scope(&store, &db, &keep_x, true);
+        assert_eq!(stored_follow(&store, NATIVE_X), Some(x));
+        assert_eq!(stored_follow(&store, NATIVE_Y), None);
+    }
+
+    #[test]
+    fn legacy_target_keys_do_not_change_at_activation() {
+        for target in [1, 42, u32::MAX as u64] {
+            let keys = || {
+                (
+                    LinkStore::make_add_key(&follow(target, 1)).unwrap(),
+                    LinkStore::make_remove_key(&unfollow(target, 1)).unwrap(),
+                )
+            };
+            let before = {
+                let _scope = before_activation();
+                keys()
+            };
+            let _scope = after_activation();
+            assert_eq!(before, keys());
+        }
+    }
 }

@@ -418,11 +418,10 @@ impl ShardEngine {
         messages: Vec<MempoolMessage>,
         timestamp: &FarcasterTime,
     ) -> Result<ShardStateChange, EngineError> {
-        let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
-            self.stores.native_registration.active(
-                shard_id,
-                self.get_confirmed_height().block_number.saturating_add(1),
-            ),
+        let _fid_encoding = crate::native_registration::FidEncodingScope::at(
+            &self.stores.native_registration,
+            shard_id,
+            self.get_confirmed_height().block_number.saturating_add(1),
         );
         self.metrics.count(
             "prepare_proposal.recv_messages",
@@ -684,10 +683,10 @@ impl ShardEngine {
         timestamp: &FarcasterTime,
         height: Height,
     ) -> Result<(Vec<HubEvent>, u64), EngineError> {
-        let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
-            self.stores
-                .native_registration
-                .active(self.shard_id, height.block_number),
+        let _fid_encoding = crate::native_registration::FidEncodingScope::at(
+            &self.stores.native_registration,
+            self.shard_id,
+            height.block_number,
         );
         let now = std::time::Instant::now();
         let mut events = vec![];
@@ -772,6 +771,9 @@ impl ShardEngine {
         txn_batch: &mut RocksDbTransactionBatch,
         trie_message: &ShardTrieEntryWithMessage,
         channel_messages_enabled: bool,
+        // Whether the snapshot's height keys links to native targets by the full FID. A node
+        // restored from an earlier snapshot must merge like its peers until activation.
+        full_link_targets: bool,
     ) -> Result<MergedReplicatorMessage, EngineError> {
         let native_key =
             crate::storage::store::account::encoded_fid_len(&trie_message.trie_key, 1) == Some(12);
@@ -786,6 +788,7 @@ impl ShardEngine {
         };
         let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
             native_key || !crate::native_registration::is_native_fid(raw_fid),
+            full_link_targets,
         );
         let (hub_event, fid) = match &trie_message.trie_message {
             Some(TrieMessage::NativeRegistration(record)) => {
@@ -897,6 +900,7 @@ impl ShardEngine {
             &mut txn_batch,
             &trie_message,
             channel_messages_enabled,
+            true,
         )?;
         self.update_trie(
             &merkle_trie::Context::new(),

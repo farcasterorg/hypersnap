@@ -25,6 +25,22 @@ The subsequent [native account API admission repair](native-admission-repair.md)
 has a separate activation schedule. Keep these original registration heights
 when deploying that repair.
 
+Links that target native accounts have a third schedule,
+`[consensus.native_registration.link_target_activation_heights]`, for data shards only:
+
+| Shard | First block keying links by the full target FID |
+| --- | ---: |
+| 1 | 53,802,769 |
+| 2 | 53,765,724 |
+
+Earlier blocks cut the target to four bytes, so all native targets of one author and
+link type share a slot and replace each other. Replay keeps that result. From these
+heights on, each native target has its own key. No stored row is rewritten: a link
+still in the shared slot is found there only for its own target, and leaves the slot
+when it is replaced or removed. A snapshot restore uses the format of the snapshot's
+height. A binary without this schedule rejects the configuration at startup, so
+deploy the binary and `validators.toml` together, before activation.
+
 Every fork validator and read node must run this code and load the updated
 configuration before activation. Startup rejects a registration schedule that
 differs from gossip or lacks a matching validator transition. With no registration

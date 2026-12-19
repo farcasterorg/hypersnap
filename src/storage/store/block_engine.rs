@@ -2110,10 +2110,10 @@ impl BlockEngine {
         timestamp: &FarcasterTime,
         version: EngineVersion,
     ) -> Result<BlockStateChange, BlockEngineError> {
-        let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
-            self.stores
-                .native_registration
-                .active(0, height.block_number),
+        let _fid_encoding = crate::native_registration::FidEncodingScope::at(
+            &self.stores.native_registration,
+            0,
+            height.block_number,
         );
         self.metrics.count(
             "recv_messages",
@@ -2312,10 +2312,10 @@ impl BlockEngine {
         timestamp: &FarcasterTime,
         version: EngineVersion,
     ) -> Result<(), BlockEngineError> {
-        let _fid_encoding = crate::native_registration::FidEncodingScope::enter(
-            self.stores
-                .native_registration
-                .active(0, height.block_number),
+        let _fid_encoding = crate::native_registration::FidEncodingScope::at(
+            &self.stores.native_registration,
+            0,
+            height.block_number,
         );
         let now = std::time::Instant::now();
         // TODO(aditi): We probably only want to check this if we're in a test env (maybe only if the network is Devnet)

@@ -36,6 +36,11 @@ pub struct Config {
     /// An absent schedule retains the previous admission behavior.
     #[serde(default)]
     pub api_activation_heights: BTreeMap<String, u64>,
+    /// First height on each data shard whose link merges key a native target by
+    /// its full FID. Earlier blocks share one slot between all native targets.
+    /// An absent schedule retains the shared slot.
+    #[serde(default)]
+    pub link_target_activation_heights: BTreeMap<String, u64>,
     #[serde(skip, default = "minimum_difficulty")]
     pub min_difficulty_bits: u32,
 }
@@ -47,6 +52,7 @@ impl Default for Config {
         Self {
             activation_heights: BTreeMap::new(),
             api_activation_heights: BTreeMap::new(),
+            link_target_activation_heights: BTreeMap::new(),
             min_difficulty_bits: MIN_DIFFICULTY_BITS,
         }
     }
@@ -58,20 +64,14 @@ impl Config {
         gossip: &BTreeMap<String, u64>,
         sets: &[crate::consensus::consensus::ValidatorSetConfig],
     ) -> Result<(), String> {
-        if !self.api_activation_heights.is_empty() {
-            if self.api_activation_heights.len() != num_shards as usize
-                || (1..=num_shards).any(|shard| {
-                    let key = shard.to_string();
-                    match (
-                        self.api_activation_heights.get(&key),
-                        self.activation_heights.get(&key),
-                    ) {
-                        (Some(api), Some(registration)) => api < registration,
-                        _ => true,
-                    }
-                })
-            {
-                return Err("native API activation requires every data shard and cannot precede registration".into());
+        for (name, heights) in [
+            ("native API", &self.api_activation_heights),
+            ("native link target", &self.link_target_activation_heights),
+        ] {
+            if !heights.is_empty() && !self.follows_registration(heights, num_shards) {
+                return Err(format!(
+                    "{name} activation requires every data shard and cannot precede registration"
+                ));
             }
         }
         if self.activation_heights.is_empty() {
@@ -97,6 +97,24 @@ impl Config {
         }
         Ok(())
     }
+    /// Whether `heights` covers exactly the data shards, none of them before
+    /// that shard's registration height.
+    fn follows_registration(&self, heights: &BTreeMap<String, u64>, num_shards: u32) -> bool {
+        heights.len() == num_shards as usize
+            && (1..=num_shards).all(|shard| {
+                let key = shard.to_string();
+                match (heights.get(&key), self.activation_heights.get(&key)) {
+                    (Some(height), Some(registration)) => height >= registration,
+                    _ => false,
+                }
+            })
+    }
+    /// Whether block `height` keys links to native targets by the full FID.
+    pub fn full_link_targets_active(&self, shard: u32, height: u64) -> bool {
+        self.link_target_activation_heights
+            .get(&shard.to_string())
+            .is_some_and(|h| height >= *h)
+    }
     pub fn api_active(&self, shard: u32, next_height: u64) -> bool {
         self.api_activation_heights
             .get(&shard.to_string())
@@ -120,14 +138,35 @@ pub fn is_native_fid(fid: u64) -> bool {
     fid >= FIRST_NATIVE_FID
 }
 
+/// The key formats in force at one block height.
+#[derive(Clone, Copy)]
+struct KeyFormat {
+    native_fids: bool,
+    full_link_targets: bool,
+}
+impl KeyFormat {
+    fn at(config: &Config, shard: u32, height: u64) -> Self {
+        Self {
+            native_fids: config.active(shard, height),
+            full_link_targets: config.full_link_targets_active(shard, height),
+        }
+    }
+}
+
 thread_local! {
-    // API reads understand both formats. Consensus execution explicitly selects
+    // API reads understand every format. Consensus execution explicitly selects
     // the format at its candidate height, including when replaying old blocks.
-    static NATIVE_FID_ENCODING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static KEY_FORMAT: std::cell::Cell<Option<KeyFormat>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn native_fid_encoding() -> bool {
-    NATIVE_FID_ENCODING.with(|mode| mode.get().unwrap_or(true))
+    KEY_FORMAT.with(|format| format.get().map_or(true, |f| f.native_fids))
+}
+
+/// Whether link add and remove keys hold a native target's full FID. `LinkStore`
+/// then still finds messages stored in the older shared slot.
+pub(crate) fn full_link_targets() -> bool {
+    KEY_FORMAT.with(|format| format.get().map_or(true, |f| f.full_link_targets))
 }
 
 /// Consensus uses its exact execution height; admission and APIs use the next
@@ -136,37 +175,50 @@ pub(crate) fn fork_active(config: &Config, shard: u32, next_height: u64) -> bool
     if !config.activation_heights.contains_key(&shard.to_string()) {
         return false;
     }
-    NATIVE_FID_ENCODING
-        .with(|mode| mode.get())
-        .unwrap_or_else(|| config.active(shard, next_height))
+    KEY_FORMAT
+        .with(|format| format.get())
+        .map_or_else(|| config.active(shard, next_height), |f| f.native_fids)
 }
 
 /// A synchronous execution scope: never retain this guard across an await.
 /// The !Send marker prevents moving a scope to another executor thread.
 pub(crate) struct FidEncodingScope {
-    previous: Option<bool>,
+    previous: Option<KeyFormat>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl FidEncodingScope {
-    pub(crate) fn enter(enabled: bool) -> Self {
+    /// Selects the formats directly, for callers that are not executing a block.
+    pub(crate) fn enter(native_fids: bool, full_link_targets: bool) -> Self {
+        Self::enter_format(KeyFormat {
+            native_fids,
+            full_link_targets,
+        })
+    }
+
+    fn enter_format(format: KeyFormat) -> Self {
         Self {
-            previous: NATIVE_FID_ENCODING.with(|mode| mode.replace(Some(enabled))),
+            previous: KEY_FORMAT.with(|current| current.replace(Some(format))),
             _thread: std::marker::PhantomData,
         }
+    }
+
+    /// Proposal and replay: the formats at the exact height being executed.
+    pub(crate) fn at(config: &Config, shard: u32, height: u64) -> Self {
+        Self::enter_format(KeyFormat::at(config, shard, height))
     }
 
     /// Standalone admission/simulation uses the next height; nested execution
     /// keeps the exact height selected by proposal or block replay.
     pub(crate) fn or_next(config: &Config, shard: u32, next_height: u64) -> Self {
-        let enabled = NATIVE_FID_ENCODING
-            .with(|mode| mode.get())
-            .unwrap_or_else(|| config.active(shard, next_height));
-        Self::enter(enabled)
+        let format = KEY_FORMAT
+            .with(|format| format.get())
+            .unwrap_or_else(|| KeyFormat::at(config, shard, next_height));
+        Self::enter_format(format)
     }
 }
 impl Drop for FidEncodingScope {
     fn drop(&mut self) {
-        NATIVE_FID_ENCODING.with(|mode| mode.set(self.previous));
+        KEY_FORMAT.with(|format| format.set(self.previous));
     }
 }
 fn invalid(message: &str) -> HubError {
@@ -598,8 +650,8 @@ mod tests {
     fn config() -> Config {
         Config {
             activation_heights: [("0".into(), 2), ("1".into(), 1), ("2".into(), 1)].into(),
-            api_activation_heights: BTreeMap::new(),
             min_difficulty_bits: 4,
+            ..Default::default()
         }
     }
     fn registration(
@@ -694,7 +746,7 @@ mod tests {
         let fid = FIRST_NATIVE_FID + 42;
         let native_key = TrieKey::for_fid(fid);
         {
-            let _legacy = FidEncodingScope::enter(false);
+            let _legacy = FidEncodingScope::enter(false, false);
             assert_eq!(make_fid_key(fid), 42u32.to_be_bytes());
             assert_eq!(crate::storage::store::account::fid_key_len(fid), 4);
             assert_eq!(TrieKey::for_fid(fid), TrieKey::for_fid(42));
@@ -703,6 +755,89 @@ mod tests {
         }
         assert_eq!(TrieKey::for_fid(fid), native_key);
         assert_eq!(make_fid_key(fid).len(), 12);
+    }
+
+    #[test]
+    fn link_target_format_follows_its_own_schedule() {
+        let mut config = config();
+        config.link_target_activation_heights = [("1".into(), 5)].into();
+        for (shard, height, expected) in [(1, 4, false), (1, 5, true), (2, 5, false)] {
+            let _scope = FidEncodingScope::at(&config, shard, height);
+            assert!(native_fid_encoding());
+            assert_eq!(
+                full_link_targets(),
+                expected,
+                "shard {shard} height {height}"
+            );
+            // Nested execution keeps the height already selected.
+            let _nested = FidEncodingScope::or_next(&config, 1, 100);
+            assert_eq!(full_link_targets(), expected);
+        }
+        // API reads run outside any scope and look for both formats.
+        assert!(full_link_targets());
+    }
+
+    #[test]
+    fn link_target_schedule_covers_data_shards_after_registration() {
+        let sets: Vec<_> = config()
+            .activation_heights
+            .iter()
+            .map(
+                |(shard, height)| crate::consensus::consensus::ValidatorSetConfig {
+                    effective_at: *height,
+                    validator_public_keys: vec![],
+                    shard_ids: vec![shard.parse().unwrap()],
+                },
+            )
+            .collect();
+        let validate = |heights: &[(&str, u64)]| {
+            let mut config = config();
+            config.link_target_activation_heights =
+                heights.iter().map(|(s, h)| (s.to_string(), *h)).collect();
+            config.validate(2, &config.activation_heights, &sets)
+        };
+        assert!(validate(&[]).is_ok());
+        assert!(validate(&[("1", 1), ("2", 9)]).is_ok());
+        assert!(validate(&[("1", 9)]).is_err());
+        assert!(validate(&[("0", 9), ("1", 9), ("2", 9)]).is_err());
+        assert!(validate(&[("1", 0), ("2", 9)]).is_err());
+    }
+
+    #[test]
+    fn shipped_link_target_heights_match_the_validator_set_that_drops_feli() {
+        use crate::consensus::consensus::ValidatorSetConfig;
+        const FELI: &str = "11d29550dd4024f3cd79fa1871d4ea01659c650a4aee9f06969a3b4f53da7242";
+        let file: toml::Value = toml::from_str(include_str!("../validators.toml")).unwrap();
+        let consensus = &file["consensus"];
+        let config: Config = consensus["native_registration"].clone().try_into().unwrap();
+        let sets: Vec<ValidatorSetConfig> = consensus["validator_sets"].clone().try_into().unwrap();
+        let cutovers: BTreeMap<String, u64> =
+            file["gossip"]["topic_cutovers"].clone().try_into().unwrap();
+        config.validate(2, &cutovers, &sets).unwrap();
+
+        for shard in 0..=2u32 {
+            let history: Vec<_> = sets
+                .iter()
+                .filter(|set| set.shard_ids.contains(&shard))
+                .collect();
+            assert!(history
+                .windows(2)
+                .all(|pair| pair[0].effective_at < pair[1].effective_at));
+            let removal = history
+                .iter()
+                .position(|set| set.validator_public_keys.iter().any(|key| key == FELI))
+                .map(|added| added + 1)
+                .unwrap();
+            let mut expected = history[removal - 1].validator_public_keys.clone();
+            expected.retain(|key| key != FELI);
+            assert_eq!(history[removal].validator_public_keys, expected);
+            if shard > 0 {
+                assert_eq!(
+                    config.link_target_activation_heights[&shard.to_string()],
+                    history[removal].effective_at
+                );
+            }
+        }
     }
 
     #[test]
@@ -726,7 +861,7 @@ mod tests {
         assert_eq!(state.transactions.len(), 1);
         blocks::validate_and_commit_state_change(&mut engine, &state);
         let legacy_key = {
-            let _scope = FidEncodingScope::enter(false);
+            let _scope = FidEncodingScope::enter(false, false);
             TrieKey::for_onchain_event(&rent)
         };
         assert!(engine.trie_key_exists(
@@ -788,7 +923,7 @@ mod tests {
         let stores = engine.get_stores();
         assert!(stores.storage_limits_disabled());
         {
-            let _historical = FidEncodingScope::enter(false);
+            let _historical = FidEncodingScope::enter(false, false);
             assert!(!stores.storage_limits_disabled());
             assert_eq!(stores.get_storage_limits(fid).unwrap().limits[0].limit, 0);
         }
@@ -1395,7 +1530,7 @@ mod tests {
         };
         let mut txn = RocksDbTransactionBatch::new();
         let result = shard
-            .replay_replicator_message(&mut txn, &entry, true)
+            .replay_replicator_message(&mut txn, &entry, true, true)
             .unwrap();
         assert_eq!(result.trie_keys, vec![trie_key(&record)]);
         shard.db.commit(txn).unwrap();
@@ -1412,7 +1547,7 @@ mod tests {
             ..entry
         };
         assert!(shard
-            .replay_replicator_message(&mut RocksDbTransactionBatch::new(), &wrong, true)
+            .replay_replicator_message(&mut RocksDbTransactionBatch::new(), &wrong, true, true)
             .is_err());
     }
 }

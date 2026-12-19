@@ -150,6 +150,7 @@ impl ShardProgress {
 pub struct ReplicatorBootstrap {
     shutdown: Arc<AtomicBool>,
     fc_network: crate::proto::FarcasterNetwork,
+    native_registration: crate::native_registration::Config,
     statsd_client: StatsdClientWrapper,
     gossip_config: gossip::Config,
     data_shard_ids: Vec<u32>,
@@ -165,6 +166,7 @@ impl ReplicatorBootstrap {
         Self {
             shutdown: Arc::new(AtomicBool::new(false)),
             fc_network: app_config.fc_network,
+            native_registration: app_config.consensus.native_registration.clone(),
             statsd_client,
             gossip_config: app_config.gossip.clone(),
             data_shard_ids: app_config.consensus.shard_ids.clone(),
@@ -186,6 +188,7 @@ impl ReplicatorBootstrap {
         Self {
             shutdown: Arc::new(AtomicBool::new(false)),
             fc_network: app_config.fc_network,
+            native_registration: app_config.consensus.native_registration.clone(),
             statsd_client,
             gossip_config: app_config.gossip.clone(),
             data_shard_ids: app_config.consensus.shard_ids.clone(),
@@ -859,11 +862,14 @@ impl ReplicatorBootstrap {
 
         // 1. Create the engine and trie objects
         let mut status = work_item.current_status;
-        let snapshot_timestamp = work_item.rpc_client_manager.get_metadata().timestamp;
+        let snapshot = work_item.rpc_client_manager.get_metadata();
         let channel_messages_enabled = EngineVersion::channel_messages_enabled_for_snapshot(
-            snapshot_timestamp,
+            snapshot.timestamp,
             self.fc_network,
         );
+        let full_link_targets = self
+            .native_registration
+            .full_link_targets_active(shard_id, snapshot.height);
 
         loop {
             let mut last_fid = status.last_fid;
@@ -914,6 +920,7 @@ impl ReplicatorBootstrap {
                     &mut txn_batch,
                     trie_message_entry,
                     channel_messages_enabled,
+                    full_link_targets,
                 ) {
                     Ok(m) => {
                         // For storage lend messages, we insert 2 keys per message

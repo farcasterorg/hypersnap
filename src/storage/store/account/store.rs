@@ -261,6 +261,52 @@ pub trait StoreDef: Send + Sync {
     ) -> Result<Vec<u8>, HubError>;
     fn make_compact_state_prefix(&self, fid: u64, ctx: StateContext) -> Result<Vec<u8>, HubError>;
 
+    /// The `ts_hash` of the stored add that conflicts with `message`.
+    fn find_add(
+        &self,
+        db: &RocksDB,
+        txn: &RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<Option<Vec<u8>>, HubError> {
+        get_from_db_or_txn(db, txn, &self.make_add_key(message, ctx)?)
+    }
+
+    /// The `ts_hash` of the stored remove that conflicts with `message`.
+    fn find_remove(
+        &self,
+        db: &RocksDB,
+        txn: &RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<Option<Vec<u8>>, HubError> {
+        get_from_db_or_txn(db, txn, &self.make_remove_key(message, ctx)?)
+    }
+
+    /// Delete the key that `find_add` resolves for the stored add `message`.
+    fn delete_add_key(
+        &self,
+        _db: &RocksDB,
+        txn: &mut RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<(), HubError> {
+        txn.delete(self.make_add_key(message, ctx)?);
+        Ok(())
+    }
+
+    /// Delete the key that `find_remove` resolves for the stored remove `message`.
+    fn delete_remove_key(
+        &self,
+        _db: &RocksDB,
+        txn: &mut RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<(), HubError> {
+        txn.delete(self.make_remove_key(message, ctx)?);
+        Ok(())
+    }
+
     fn get_prune_size_limit(&self) -> u32;
 
     fn get_merge_conflicts(
@@ -274,8 +320,7 @@ pub trait StoreDef: Send + Sync {
         let mut conflicts = vec![];
 
         if self.remove_type_supported() {
-            let remove_key = self.make_remove_key(message, ctx)?;
-            let remove_ts_hash = get_from_db_or_txn(db, txn, &remove_key)?;
+            let remove_ts_hash = self.find_remove(db, txn, message, ctx)?;
 
             if remove_ts_hash.is_some() {
                 let remove_compare = self.message_compare(
@@ -318,8 +363,7 @@ pub trait StoreDef: Send + Sync {
         }
 
         // Check if there is an add timestamp hash for this
-        let add_key = self.make_add_key(message, ctx)?;
-        let add_ts_hash = get_from_db_or_txn(db, txn, &add_key)?;
+        let add_ts_hash = self.find_add(db, txn, message, ctx)?;
 
         if add_ts_hash.is_some() {
             let add_compare = self.message_compare(
@@ -575,10 +619,9 @@ impl<T: StoreDef + Clone> Store<T> {
             Some(txn) => txn,
             None => &RocksDbTransactionBatch::new(),
         };
-        let adds_key = self
-            .store_def
-            .make_add_key(partial_message, self.state_context)?;
-        let message_ts_hash = get_from_db_or_txn(&self.db, txn, &adds_key)?;
+        let message_ts_hash =
+            self.store_def
+                .find_add(&self.db, txn, partial_message, self.state_context)?;
 
         if message_ts_hash.is_none() {
             return Ok(None);
@@ -635,10 +678,9 @@ impl<T: StoreDef + Clone> Store<T> {
             Some(txn) => txn,
             None => &RocksDbTransactionBatch::new(),
         };
-        let removes_key = self
-            .store_def
-            .make_remove_key(partial_message, self.state_context)?;
-        let message_ts_hash = get_from_db_or_txn(&self.db, txn, &removes_key)?;
+        let message_ts_hash =
+            self.store_def
+                .find_remove(&self.db, txn, partial_message, self.state_context)?;
 
         if message_ts_hash.is_none() {
             return Ok(None);
@@ -794,8 +836,8 @@ impl<T: StoreDef + Clone> Store<T> {
             self.store_def.delete_follow_index(&self.db, txn, message)?;
         }
 
-        let add_key = self.store_def.make_add_key(message, self.state_context)?;
-        txn.delete(add_key);
+        self.store_def
+            .delete_add_key(&self.db, txn, message, self.state_context)?;
 
         delete_message_transaction_with_prefix(
             txn,
@@ -845,10 +887,8 @@ impl<T: StoreDef + Clone> Store<T> {
             });
         }
 
-        let remove_key = self
-            .store_def
-            .make_remove_key(message, self.state_context)?;
-        txn.delete(remove_key);
+        self.store_def
+            .delete_remove_key(&self.db, txn, message, self.state_context)?;
 
         delete_message_transaction_with_prefix(
             txn,
