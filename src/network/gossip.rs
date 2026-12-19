@@ -1385,8 +1385,20 @@ impl SnapchainGossip {
                                         },
                                     }
                                 },
-                                sync::Event::OutboundFailure {peer, connection_id: _, error, request_id: _} => {
+                                sync::Event::OutboundFailure {peer, connection_id: _, error, request_id} => {
                                     warn!("Failed to send RPC request to peer: {:?} due to: {:?}", peer, error);
+                                    // The request never produced a response; let the
+                                    // connector stop tracking it instead of waiting
+                                    // for the engine-side timeout.
+                                    if let Some(system_tx) = &self.system_tx {
+                                        let event = MalachiteNetworkEvent::SyncOutboundFailure(
+                                            MalachitePeerId::from_libp2p(&peer),
+                                            request_id,
+                                        );
+                                        if let Err(e) = system_tx.send(SystemMessage::MalachiteNetwork(MalachiteEventShard::None, event)).await {
+                                            warn!("Failed to forward outbound failure notification: {}", e);
+                                        }
+                                    }
                                 }
                                 sync::Event::InboundFailure {peer, connection_id: _, error, request_id} => {
                                     self.sync_channels.remove(&request_id);

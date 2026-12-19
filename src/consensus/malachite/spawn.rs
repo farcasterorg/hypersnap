@@ -144,6 +144,9 @@ pub async fn spawn_sync_actor(
     let params = SyncParams {
         status_update_interval: config.status_update_interval,
         request_timeout: config.request_timeout,
+        window: config.window,
+        max_per_peer: config.max_per_peer,
+        fetch_policy: config.fetch_policy,
     };
 
     let metrics = SyncMetrics::register(registry);
@@ -237,6 +240,8 @@ impl MalachiteConsensusActors {
         let sync_config = ValueSyncConfig {
             request_timeout: config.sync_request_timeout,
             status_update_interval: config.sync_status_update_interval,
+            window: config.sync_window,
+            max_per_peer: config.sync_max_per_peer,
             ..ValueSyncConfig::default()
         };
         let sync_actor = spawn_sync_actor(

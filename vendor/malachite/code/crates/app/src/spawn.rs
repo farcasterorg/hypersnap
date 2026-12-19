@@ -163,6 +163,9 @@ where
     let params = SyncParams {
         status_update_interval: config.status_update_interval,
         request_timeout: config.request_timeout,
+        window: config.window,
+        max_per_peer: config.max_per_peer,
+        fetch_policy: config.fetch_policy,
     };
 
     let metrics = sync::Metrics::register(registry);

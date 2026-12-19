@@ -71,6 +71,21 @@ pub struct Config {
     pub sync_request_timeout: Duration,
     pub sync_status_update_interval: Duration,
     pub reconcile_heartbeat_event: u64,
+
+    /// Number of heights to fetch in parallel when catching up. 0 = disabled (sequential sync).
+    #[serde(default = "default_sync_window")]
+    pub sync_window: usize,
+    /// Maximum number of outstanding sync requests per peer. 0 = unlimited.
+    #[serde(default = "default_sync_max_per_peer")]
+    pub sync_max_per_peer: usize,
+}
+
+fn default_sync_window() -> usize {
+    16
+}
+
+fn default_sync_max_per_peer() -> usize {
+    4
 }
 
 impl Config {
@@ -98,6 +113,8 @@ impl Config {
             sync_request_timeout: self.sync_request_timeout,
             sync_status_update_interval: self.sync_status_update_interval,
             reconcile_heartbeat_event: self.reconcile_heartbeat_event,
+            sync_window: self.sync_window,
+            sync_max_per_peer: self.sync_max_per_peer,
         }
     }
 
@@ -197,6 +214,8 @@ impl Default for Config {
             sync_request_timeout: Duration::from_secs(2),
             sync_status_update_interval: Duration::from_secs(10),
             reconcile_heartbeat_event: 0,
+            sync_window: default_sync_window(),
+            sync_max_per_peer: default_sync_max_per_peer(),
         }
     }
 }

@@ -27,6 +27,10 @@ use super::participation::Participation;
 pub type MalachiteNetworkActorMsg = Msg<SnapchainValidatorContext>;
 pub type MalachiteNetworkEvent = Event;
 
+/// How long a dead outbound request id stays remembered. A response arriving
+/// after this window falls through to the engine, which drops unknown ids.
+const OUTBOUND_DEAD_WINDOW: Duration = Duration::from_secs(300);
+
 pub struct MalachiteNetworkConnector<Codec> {
     pub codec: Codec,
 }
@@ -36,6 +40,10 @@ pub struct NetworkConnectorState {
     output_port: OutputPort<NetworkEvent<SnapchainValidatorContext>>,
     inbound_requests: HashMap<sync::InboundRequestId, request_response::InboundRequestId>,
     outbound_requests: HashMap<sync::OutboundRequestId, request_response::OutboundRequestId>,
+    /// Outbound requests the engine gave up on (timeout) or that failed to
+    /// send. A response carrying a dead id is dropped here instead of being
+    /// forwarded or counted.
+    dead_outbound_requests: HashMap<sync::OutboundRequestId, Instant>,
     gossip_tx: mpsc::Sender<GossipEvent<SnapchainValidatorContext>>,
     statsd: StatsdClientWrapper,
     sync_peers: Option<HashSet<MalachitePeerId>>,
@@ -93,6 +101,7 @@ where
             gossip_tx: args.gossip_tx.clone(),
             inbound_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
+            dead_outbound_requests: HashMap::new(),
             peer_id: args.peer_id,
             statsd: args.statsd,
             sync_peers: args.sync_peers,
@@ -123,6 +132,7 @@ where
             gossip_tx,
             inbound_requests,
             outbound_requests,
+            dead_outbound_requests,
             statsd,
             peer_id: _,
             sync_peers,
@@ -136,6 +146,7 @@ where
         pending_statuses.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(30));
         recovery_requests.retain(|_, (_, _, _, t)| t.elapsed() < Duration::from_secs(10));
         pol_requests.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(10));
+        dead_outbound_requests.retain(|_, t| t.elapsed() < OUTBOUND_DEAD_WINDOW);
         match msg {
             Msg::Subscribe(subscriber) => {
                 subscriber.subscribe_to_port(output_port);
@@ -226,6 +237,24 @@ where
                 }
             }
 
+            Msg::OutgoingRequestTimedOut(request_id) => {
+                // The engine gave up on this request. Drop the pending entry so
+                // the gauge tracks reality, and dead-mark the id so any late
+                // response is dropped instead of resurrecting the request.
+                let removed = outbound_requests.remove(&request_id).is_some();
+                dead_outbound_requests.insert(request_id.clone(), Instant::now());
+                statsd.gauge(
+                    "sync.pending_outbound_requests",
+                    outbound_requests.len() as u64,
+                    vec![],
+                );
+                if removed {
+                    debug!(%request_id, "Sync request timed out; dropped pending outbound entry");
+                } else {
+                    debug!(%request_id, "Timeout for untracked outbound request");
+                }
+            }
+
             Msg::OutgoingResponse(request_id, response) => {
                 let request_id = inbound_requests.remove(&request_id);
                 statsd.gauge(
@@ -261,6 +290,26 @@ where
             Msg::NewEvent(Event::PeerDisconnected(peer_id)) => {
                 connected_peers.remove(&peer_id);
                 output_port.send(NetworkEvent::PeerDisconnected(peer_id));
+            }
+
+            Msg::NewEvent(Event::SyncOutboundFailure(_, request_id)) => {
+                // The request failed before any response could arrive. The
+                // event is broadcast to every shard; only the connector that
+                // tracks this id has an entry to clean.
+                if let Some(sync_id) = outbound_requests
+                    .iter()
+                    .find(|(_, libp2p_id)| **libp2p_id == request_id)
+                    .map(|(sync_id, _)| sync_id.clone())
+                {
+                    outbound_requests.remove(&sync_id);
+                    dead_outbound_requests.insert(sync_id.clone(), Instant::now());
+                    statsd.gauge(
+                        "sync.pending_outbound_requests",
+                        outbound_requests.len() as u64,
+                        vec![],
+                    );
+                    debug!(%request_id, %sync_id, "Sync request failed to send; dropped pending outbound entry");
+                }
             }
 
             Msg::NewEvent(Event::Message(Channel::Consensus, from, data)) => {
@@ -497,6 +546,17 @@ where
                     peer,
                     body,
                 } => {
+                    if dead_outbound_requests
+                        .contains_key(&sync::OutboundRequestId::new(request_id))
+                    {
+                        debug!(
+                            peer_id = peer.to_string(),
+                            request_id = request_id.to_string(),
+                            "Dropping late response for a dead outbound request"
+                        );
+                        return Ok(());
+                    }
+
                     let response: sync::Response<SnapchainValidatorContext> =
                         match self.codec.decode(body) {
                             Ok(response) => response,

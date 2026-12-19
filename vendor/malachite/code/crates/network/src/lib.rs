@@ -135,6 +135,9 @@ pub enum Event {
     PeerDisconnected(PeerId),
     Message(Channel, PeerId, Bytes),
     Sync(sync::RawMessage),
+    /// An outbound sync request failed before a usable response could arrive.
+    /// Carries the request id so callers can stop waiting on it.
+    SyncOutboundFailure(PeerId, OutboundRequestId),
 }
 
 #[derive(Debug)]

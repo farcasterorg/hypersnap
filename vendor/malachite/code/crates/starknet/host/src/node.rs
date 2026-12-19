@@ -407,6 +407,7 @@ fn make_distributed_config(
             enabled: false,
             status_update_interval: Duration::from_secs(0),
             request_timeout: Duration::from_secs(0),
+            ..ValueSyncConfig::default()
         },
         metrics: MetricsConfig {
             enabled: true,

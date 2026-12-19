@@ -1,3 +1,4 @@
+use core::cmp::max;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
@@ -146,7 +147,7 @@ where
 pub async fn on_tick<Ctx>(
     co: Co<Ctx>,
     state: &mut State<Ctx>,
-    _metrics: &Metrics,
+    metrics: &Metrics,
 ) -> Result<(), Error<Ctx>>
 where
     Ctx: Context,
@@ -154,6 +155,26 @@ where
     debug!(height.tip = %state.tip_height, "Broadcasting status");
 
     perform!(co, Effect::BroadcastStatus(state.tip_height));
+
+    if state.params.window > 0 {
+        // The no-progress sweep is tick-gated: on validators the status
+        // tick fires every 10 s (status_update_interval), so this 15 s window
+        // effectively fires at most once per tick.
+        if state.no_progress_sweep_due() {
+            warn!(
+                height.tip = %state.tip_height,
+                "No sync progress lately, expiring stale received heights for refetch"
+            );
+            // Sweep discipline: drop only received entries past their TTL.
+            // Fresh entries survive, so the refill below goes through the same
+            // pending/received guard as any other fill and never re-requests a
+            // height whose response just arrived.
+            state.prune_received();
+            state.last_progress = std::time::Instant::now();
+        }
+
+        fill_window(&co, state, metrics).await?;
+    }
 
     Ok(())
 }
@@ -195,7 +216,7 @@ where
 
         // We are lagging behind one of our peer at least,
         // request sync from any peer already at or above that peer's height.
-        request_value(co, state, metrics).await?;
+        dispatch_value_requests(&co, state, metrics).await?;
     }
 
     Ok(())
@@ -224,7 +245,7 @@ where
 
 #[tracing::instrument(skip_all)]
 pub async fn on_value_response<Ctx>(
-    _co: Co<Ctx>,
+    co: Co<Ctx>,
     state: &mut State<Ctx>,
     metrics: &Metrics,
     request_id: OutboundRequestId,
@@ -236,9 +257,20 @@ where
 {
     debug!(%response.height, %request_id, %peer, "Received response");
 
+    // Only clear the pending request for the height the engine forwarded.
+    // A mismatched response never reaches here: the engine drops it and
+    // waits for that request's own timeout.
     state.remove_pending_decided_value_request(response.height);
+    state.record_response(&peer, response.height, response.value.is_some());
 
     metrics.decided_value_response_received(response.height.as_u64());
+
+    // Refill promptly on every response: an empty response leaves its height
+    // unrequested and unreceived, and under the fair policy no sweep used to
+    // pick it up until the next status or tick.
+    if state.params.window > 0 {
+        fill_window(&co, state, metrics).await?;
+    }
 
     Ok(())
 }
@@ -259,7 +291,7 @@ where
 
     // Check if there is any peer already at or above the height we just started,
     // and request sync from that peer in order to catch up.
-    request_value(co, state, metrics).await?;
+    dispatch_value_requests(&co, state, metrics).await?;
 
     Ok(())
 }
@@ -276,6 +308,12 @@ where
     if state.tip_height < height {
         debug!(height.tip = %height, "Updating tip height");
 
+        // Refresh progress BEFORE assigning the new tip: `note_progress`
+        // compares against the current tip. Called after the assignment its
+        // guard was always false, `last_progress` never refreshed on real
+        // progress, and the no-progress sweep fired on every tick even while
+        // the tip advanced.
+        state.note_progress(height);
         state.tip_height = height;
         state.remove_pending_decided_value_request(height);
     }
@@ -323,7 +361,7 @@ where
 }
 
 pub async fn on_sync_request_timed_out<Ctx>(
-    _co: Co<Ctx>,
+    co: Co<Ctx>,
     state: &mut State<Ctx>,
     metrics: &Metrics,
     peer_id: PeerId,
@@ -337,7 +375,14 @@ where
             let height = value_request.height;
             warn!(%peer_id, %height, "Value request timed out");
             state.remove_pending_decided_value_request(height);
+            state.exclude_peer_for(height, &peer_id);
             metrics.decided_value_request_timed_out(height.as_u64());
+
+            // Refill promptly: the timed-out height is excluded from this peer
+            // and the rest of the window is already partially in flight.
+            if state.params.window > 0 {
+                fill_window(&co, state, metrics).await?;
+            }
         }
         Request::VoteSetRequest(vote_set_request) => {
             let height = vote_set_request.height;
@@ -355,7 +400,7 @@ where
 /// and there is peer at a higher height than our sync height,
 /// then sync from that peer.
 async fn request_value<Ctx>(
-    co: Co<Ctx>,
+    co: &Co<Ctx>,
     state: &mut State<Ctx>,
     metrics: &Metrics,
 ) -> Result<(), Error<Ctx>>
@@ -378,8 +423,71 @@ where
     Ok(())
 }
 
+/// Issue value requests for the heights we are missing, windowed when enabled.
+///
+/// With `window > 0`, fills the window `[sync_height, sync_height + window - 1]`
+/// capped at the tallest peer height, requesting every height that is neither
+/// pending nor already received. With `window == 0`, falls back to the legacy
+/// sequential single-request behavior.
+async fn dispatch_value_requests<Ctx>(
+    co: &Co<Ctx>,
+    state: &mut State<Ctx>,
+    metrics: &Metrics,
+) -> Result<(), Error<Ctx>>
+where
+    Ctx: Context,
+{
+    if state.params.window > 0 {
+        fill_window(co, state, metrics).await
+    } else {
+        request_value(co, state, metrics).await
+    }
+}
+
+/// Fill the sync window: for each height in the window that we have neither
+/// pending nor received, pick a peer according to the fetch policy and
+/// request the value from it.
+async fn fill_window<Ctx>(
+    co: &Co<Ctx>,
+    state: &mut State<Ctx>,
+    metrics: &Metrics,
+) -> Result<(), Error<Ctx>>
+where
+    Ctx: Context,
+{
+    if state.params.window == 0 {
+        // Windowed sync disabled: keep the legacy behavior.
+        return Ok(());
+    }
+
+    // Heights at or below the tip are decided locally, stop remembering them.
+    state.prune_received();
+
+    let Some(window_end) = state.window_end() else {
+        return Ok(());
+    };
+
+    // Never request a height at or below the tip: those values are already
+    // decided locally. Without this bound the drain frontier loops forever:
+    // `prune_received` above just dropped the received entry of the height
+    // that committed last (height == tip), leaving it neither pending nor
+    // received yet inside the window, so the fill re-requested it and each
+    // response re-triggered the fill at network RTT speed, past closure.
+    let mut height = max(state.sync_height, state.tip_height.increment());
+    while height <= window_end {
+        if !state.has_pending_decided_value_request(&height) && !state.has_received(&height) {
+            if let Some(peer) = state.select_peer_for(height) {
+                request_value_from_peer(co, state, metrics, height, peer).await?;
+            }
+        }
+        height = height.increment();
+    }
+
+    Ok(())
+}
+
 async fn request_value_from_peer<Ctx>(
-    co: Co<Ctx>,
+    co: &Co<Ctx>,
     state: &mut State<Ctx>,
     metrics: &Metrics,
     height: Ctx::Height,
@@ -392,11 +500,12 @@ where
 
     perform!(
         co,
-        Effect::SendValueRequest(peer, ValueRequest::new(height))
+        Effect::SendValueRequest(peer.clone(), ValueRequest::new(height))
     );
 
     metrics.decided_value_request_sent(height.as_u64());
-    state.store_pending_decided_value_request(height, peer);
+    state.store_pending_decided_value_request(height, peer.clone());
+    state.record_request(&peer);
 
     Ok(())
 }
@@ -423,7 +532,7 @@ where
         return Ok(());
     };
 
-    request_value_from_peer(co, state, metrics, certificate.height, peer).await
+    request_value_from_peer(&co, state, metrics, certificate.height, peer).await
 }
 
 pub async fn on_get_vote_set<Ctx>(

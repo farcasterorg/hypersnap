@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio::{select, time};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, strum_macros::Display)]
 pub enum ProposalSource {
@@ -249,10 +249,30 @@ impl ShardProposer {
 
             let confirmed_height = self.get_confirmed_height();
             if height != confirmed_height.increment() {
+                // A certified sync value carries a commit certificate that was
+                // verified before storage in core-consensus, and the WindowQueue
+                // replays certified values in order; its safety nets are that
+                // verification plus commit-time validation. Marking it Valid
+                // defers validation to the commit path so the value can mux with
+                // its buffered certificate; the strict gate below would poison
+                // it, the driver would park in Prevote, and sync_height would
+                // freeze. Note: the commit-time net is halt-on-failure, the same
+                // semantics as today for any decided value, not a graceful skip.
+                if certified {
+                    info!(
+                        shard = height.shard_index,
+                        height = height.block_number,
+                        our_height = confirmed_height.block_number,
+                        source = "sync",
+                        "Deferring validation of certified sync value past the next height"
+                    );
+                    return Validity::Valid;
+                }
                 warn!(
                     shard = height.shard_index,
                     our_height = confirmed_height.block_number,
                     proposal_height = height.block_number,
+                    source = "gossip",
                     "Cannot validate height, not the next height"
                 );
                 return Validity::Invalid;
@@ -453,6 +473,12 @@ impl BlockProposer {
             engine,
             statsd_client,
         }
+    }
+
+    /// Like `add_proposed_value`, for a value that arrived through value sync
+    /// carrying a commit certificate.
+    pub fn add_certified_value(&mut self, full_proposal: &WellFormedProposal) -> Validity {
+        self.add_value(full_proposal, true)
     }
 
     pub fn get_shard_witness_at_height(
@@ -663,7 +689,80 @@ impl Proposer for BlockProposer {
         proposal
     }
 
+    fn get_proposed_value(&self, shard_hash: &ShardHash) -> Option<WellFormedProposal> {
+        self.proposed_blocks.get_by_shard_hash(&shard_hash).cloned()
+    }
+
+    fn has_proposed_value_for_height(&self, height: Height) -> bool {
+        self.proposed_blocks.has_height(height)
+    }
+
+    async fn decide(&mut self, commits: Commits) {
+        let value = commits.value.clone().unwrap();
+        let height = commits.height.unwrap();
+        if let Some(proposal) = self.proposed_blocks.get_by_shard_hash(&value) {
+            let block = proposal.proposal().block(commits).unwrap();
+            for witness in &block.shard_witness.as_ref().unwrap().shard_chunk_witnesses {
+                self.statsd_client.gauge_with_shard(
+                    witness.height.unwrap().shard_index,
+                    "block_engine.shard_height",
+                    witness.height.unwrap().block_number,
+                );
+            }
+            self.publish_new_block(block.clone()).await;
+            self.engine.commit_block(&block);
+            self.proposed_blocks.decide(height);
+        } else {
+            panic!(
+                "Unable to find proposal for decided value. height {}, round {}, shard_hash {}",
+                height.to_string(),
+                commits.round,
+                hex::encode(value.hash),
+            )
+        }
+
+        // TODO: We might need to prune proposed blocks (and similarly in shard proposer)
+        self.statsd_client.gauge_with_shard(
+            self.shard_id.shard_id(),
+            "proposer.pending_blocks",
+            self.proposed_blocks.count() as u64,
+        );
+    }
+
+    async fn get_decided_value(
+        &self,
+        height: Height,
+    ) -> Option<(Commits, full_proposal::ProposedValue)> {
+        let maybe_block = self.engine.get_block_by_height(height);
+        match maybe_block {
+            Some(block) => {
+                let commits = block.commits.clone().unwrap();
+                Some((commits, full_proposal::ProposedValue::Block(block)))
+            }
+            _ => None,
+        }
+    }
+
+    fn get_confirmed_height(&self) -> Height {
+        self.engine.get_confirmed_height()
+    }
+
+    fn get_min_height(&self) -> Height {
+        // Always return the genesis block, until we implement pruning
+        Height::new(self.shard_id.shard_id(), 1)
+    }
+
     fn add_proposed_value(&mut self, full_proposal: &WellFormedProposal) -> Validity {
+        self.add_value(full_proposal, false)
+    }
+}
+
+impl BlockProposer {
+    /// Cache and validate a block. `certified` marks a value that arrived
+    /// through value sync with a commit certificate: like the shard proposer,
+    /// it may be deferred to the commit path when its only gap is height
+    /// distance from the tip, and it can prove state left past the tip.
+    fn add_value(&mut self, full_proposal: &WellFormedProposal, certified: bool) -> Validity {
         if let Some(proto::full_proposal::ProposedValue::Block(block)) =
             &full_proposal.proposal().proposed_value
         {
@@ -771,10 +870,27 @@ impl Proposer for BlockProposer {
 
             let confirmed_height = self.get_confirmed_height();
             if height != confirmed_height.increment() {
+                // Same deferred-valid rule as the shard proposer: the certified
+                // sync value's certificate was verified before storage in
+                // core-consensus, and the WindowQueue replays it in order;
+                // validation defers to commit_block. Note: that net is
+                // halt-on-failure, the same semantics as today for any decided
+                // value, not a graceful skip. The strict gate below stays for
+                // gossip, whose far-future values must keep failing it.
+                if certified {
+                    info!(
+                        height = height.block_number,
+                        our_height = confirmed_height.block_number,
+                        source = "sync",
+                        "Deferring validation of certified sync value past the next height"
+                    );
+                    return Validity::Valid;
+                }
                 warn!(
                     shard = height.shard_index,
                     our_height = confirmed_height.block_number,
                     proposal_height = height.block_number,
+                    source = "gossip",
                     "Cannot validate height, not the next height"
                 );
                 return Validity::Invalid;
@@ -785,68 +901,5 @@ impl Proposer for BlockProposer {
             };
         }
         Validity::Valid // TODO: Validate proposer signature?
-    }
-
-    fn get_proposed_value(&self, shard_hash: &ShardHash) -> Option<WellFormedProposal> {
-        self.proposed_blocks.get_by_shard_hash(&shard_hash).cloned()
-    }
-
-    fn has_proposed_value_for_height(&self, height: Height) -> bool {
-        self.proposed_blocks.has_height(height)
-    }
-
-    async fn decide(&mut self, commits: Commits) {
-        let value = commits.value.clone().unwrap();
-        let height = commits.height.unwrap();
-        if let Some(proposal) = self.proposed_blocks.get_by_shard_hash(&value) {
-            let block = proposal.proposal().block(commits).unwrap();
-            for witness in &block.shard_witness.as_ref().unwrap().shard_chunk_witnesses {
-                self.statsd_client.gauge_with_shard(
-                    witness.height.unwrap().shard_index,
-                    "block_engine.shard_height",
-                    witness.height.unwrap().block_number,
-                );
-            }
-            self.publish_new_block(block.clone()).await;
-            self.engine.commit_block(&block);
-            self.proposed_blocks.decide(height);
-        } else {
-            panic!(
-                "Unable to find proposal for decided value. height {}, round {}, shard_hash {}",
-                height.to_string(),
-                commits.round,
-                hex::encode(value.hash),
-            )
-        }
-
-        // TODO: We might need to prune proposed blocks (and similarly in shard proposer)
-        self.statsd_client.gauge_with_shard(
-            self.shard_id.shard_id(),
-            "proposer.pending_blocks",
-            self.proposed_blocks.count() as u64,
-        );
-    }
-
-    async fn get_decided_value(
-        &self,
-        height: Height,
-    ) -> Option<(Commits, full_proposal::ProposedValue)> {
-        let maybe_block = self.engine.get_block_by_height(height);
-        match maybe_block {
-            Some(block) => {
-                let commits = block.commits.clone().unwrap();
-                Some((commits, full_proposal::ProposedValue::Block(block)))
-            }
-            _ => None,
-        }
-    }
-
-    fn get_confirmed_height(&self) -> Height {
-        self.engine.get_confirmed_height()
-    }
-
-    fn get_min_height(&self) -> Height {
-        // Always return the genesis block, until we implement pruning
-        Height::new(self.shard_id.shard_id(), 1)
     }
 }

@@ -4415,6 +4415,7 @@ dependencies = [
  "derive-where",
  "displaydoc",
  "genawaiter",
+ "informalsystems-malachitebft-config",
  "informalsystems-malachitebft-core-types",
  "informalsystems-malachitebft-metrics",
  "informalsystems-malachitebft-peer",
@@ -7504,7 +7505,7 @@ dependencies = [
 
 [[package]]
 name = "snapchain"
-version = "0.17.21"
+version = "0.17.22"
 dependencies = [
  "alloy-contract",
  "alloy-dyn-abi",

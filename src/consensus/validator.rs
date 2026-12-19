@@ -342,7 +342,11 @@ impl ShardValidator {
             );
             Validity::Invalid
         } else if let Some(block_proposer) = &mut self.block_proposer {
-            block_proposer.add_proposed_value(full_proposal)
+            if proposal_source == ProposalSource::Sync {
+                block_proposer.add_certified_value(full_proposal)
+            } else {
+                block_proposer.add_proposed_value(full_proposal)
+            }
         } else if let Some(shard_proposer) = &mut self.shard_proposer {
             if proposal_source == ProposalSource::Sync {
                 shard_proposer.add_certified_value(full_proposal)

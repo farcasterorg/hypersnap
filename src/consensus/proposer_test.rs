@@ -422,6 +422,29 @@ mod tests {
             "a value for the height after the next one does not mean the network is on it"
         );
     }
+
+    #[tokio::test]
+    async fn test_certified_sync_value_past_the_next_height_is_deferred_valid() {
+        use crate::consensus::validator::ProposalSource;
+
+        let (mut validator, decided, _dir) = validator_after_first_height().await;
+        let later = proposal_for(&decided, Height::new(1, 3));
+        assert!(
+            validator
+                .add_proposed_value(&later, ProposalSource::Sync)
+                .validity
+                .is_valid(),
+            "a certified sync value at confirmed+2 must be deferred valid, not poisoned"
+        );
+        // The same value from gossip keeps the strict next-height gate.
+        assert!(
+            !validator
+                .add_proposed_value(&later, ProposalSource::Consensus)
+                .validity
+                .is_valid(),
+            "gossip past the next height must stay invalid"
+        );
+    }
 }
 
 mod witness_security_regressions {
@@ -639,5 +662,40 @@ mod early_next_height_proposal {
         // And the decision finds it, instead of restarting the height for sync.
         node.decide(commits_for(&second)).await;
         assert_eq!(node.get_confirmed_height(), Height::new(0, 2));
+    }
+
+    #[tokio::test]
+    async fn certified_sync_block_past_the_next_height_is_deferred_valid() {
+        // The network: blocks 1, 2 and 3 as their proposers built them, all committed.
+        let (mut network, _network_dir) = block_engine_test_helpers::setup();
+        let first = propose(&mut network, Height::new(0, 1));
+        network.commit_block(&block_of(&first));
+        let second = propose(&mut network, Height::new(0, 2));
+        network.commit_block(&block_of(&second));
+        let third = propose(&mut network, Height::new(0, 3));
+        network.commit_block(&block_of(&third));
+
+        // The node has committed only block 1.
+        let (engine, _dir) = block_engine_test_helpers::setup();
+        let mut node = BlockProposer::new(
+            Address([0u8; 32]),
+            SnapchainShard::new(0),
+            HashMap::new(),
+            2,
+            FarcasterNetwork::Devnet,
+            None,
+            engine,
+            test_helper::statsd_client(),
+        );
+        assert_eq!(node.add_proposed_value(&first), Validity::Valid);
+        node.decide(commits_for(&first)).await;
+        assert_eq!(node.get_confirmed_height(), Height::new(0, 1));
+
+        // The certified sync value for block 3, two heights past the tip, must
+        // be deferred valid so it can mux with its buffered certificate instead
+        // of poisoning the proposal and parking the driver in Prevote.
+        assert_eq!(node.add_certified_value(&third), Validity::Valid);
+        // The same block from gossip keeps the strict next-height gate.
+        assert_eq!(node.add_proposed_value(&third), Validity::Invalid);
     }
 }

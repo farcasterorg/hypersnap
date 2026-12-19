@@ -155,6 +155,10 @@ pub enum Msg<Ctx: Context> {
     /// Send a request to a peer, returning the outbound request ID
     OutgoingRequest(PeerId, Request<Ctx>, RpcReplyPort<OutboundRequestId>),
 
+    /// A previously sent outbound sync request timed out. Recipients that
+    /// track pending outbound requests should stop waiting on this ID.
+    OutgoingRequestTimedOut(OutboundRequestId),
+
     /// Send a response for a request to a peer
     OutgoingResponse(InboundRequestId, Response<Ctx>),
 
@@ -295,6 +299,11 @@ where
                 }
             }
 
+            Msg::OutgoingRequestTimedOut(_) => {
+                // This actor does not track pending outbound requests.
+                trace!("Outbound sync request timed out; nothing to clean up");
+            }
+
             Msg::OutgoingResponse(request_id, response) => {
                 let response = self.codec.encode(&response);
 
@@ -326,6 +335,11 @@ where
             Msg::NewEvent(Event::PeerDisconnected(peer_id)) => {
                 peers.remove(&peer_id);
                 output_port.send(NetworkEvent::PeerDisconnected(peer_id));
+            }
+
+            Msg::NewEvent(Event::SyncOutboundFailure(..)) => {
+                // This actor does not track pending outbound requests.
+                trace!("Outbound sync request failed; nothing to clean up");
             }
 
             Msg::NewEvent(Event::Message(Channel::Consensus, from, data)) => {
