@@ -1,11 +1,13 @@
 use super::{
-    get_many_messages,
+    fid_key_len, get_from_db_or_txn, get_many_messages, get_message_with_prefix,
     index_read::{get_union_index_page, index_roots},
-    make_fid_key, make_message_primary_key, make_user_key_with_prefix, read_fid_key, read_ts_hash,
+    make_fid_key, make_message_primary_key, make_ts_hash, make_user_key_with_prefix, read_fid_key,
+    read_ts_hash,
     store::{CompactStateDetails, MergeContext, Store, StoreDef},
     MessagesPage, StoreEventHandler, PAGE_SIZE_MAX, TS_HASH_LENGTH,
 };
 use crate::hyper::StateContext;
+use crate::native_registration::full_link_targets;
 use crate::version::version::ProtocolFeature;
 use crate::{
     core::error::HubError,
@@ -13,7 +15,10 @@ use crate::{
     storage::store::account::StoreOptions,
 };
 use crate::{proto::message_data::Body, storage::db::PageOptions};
-use crate::{proto::LinkBody, storage::util::increment_vec_u8};
+use crate::{
+    proto::LinkBody,
+    storage::util::{increment_vec_u8, vec_to_u8_24},
+};
 use crate::{
     proto::MessageData,
     storage::constants::{RootPrefix, UserPostfix},
@@ -45,6 +50,12 @@ use std::{borrow::Borrow, sync::Arc};
  * 1. fid:tsHash -> link message
  * 2. fid:set:targetCastTsHash:linkType -> fid:tsHash (Set Index)
  * 3. linkTarget:linkType:targetCastTsHash -> fid:tsHash (Target Index)
+ *
+ * Before `link_target_activation_heights`, the Set Index cut the target to its first four
+ * bytes. Those are zero for every native FID, so all native targets of one author and link type
+ * shared a slot and replaced each other. Blocks from that height on write the full target. A
+ * message still in the shared slot is found there only for its own target, and leaves the slot
+ * when it is deleted, so no existing row has to be rewritten.
  */
 #[derive(Clone)]
 pub struct LinkStore {
@@ -60,6 +71,86 @@ impl LinkStore {
     const ROOT_PREFIX_BYTE_SIZE: usize = 1;
     const ROOT_PREFIXED_FID_BYTE_SIZE: usize = 33;
     const TARGET_ID_BYTE_SIZE: usize = 4;
+
+    /// The target part of a Set Index key, in the format of the height being executed.
+    fn target_key(target_fid: u64) -> Vec<u8> {
+        let mut key = make_fid_key(target_fid);
+        if !full_link_targets() {
+            key.truncate(Self::TARGET_ID_BYTE_SIZE);
+        }
+        key
+    }
+
+    fn target_fid(message: &Message) -> Option<u64> {
+        match message.data.as_ref()?.body.as_ref()? {
+            Body::LinkBody(LinkBody {
+                target: Some(Target::TargetFid(fid)),
+                ..
+            }) => Some(*fid),
+            _ => None,
+        }
+    }
+
+    /// The older shared slot that may hold `message` in place of its full Set Index `key`.
+    /// `None` for targets whose key never changed.
+    fn shared_slot(key: &[u8], message: &Message) -> Option<Vec<u8>> {
+        let cut = fid_key_len(Self::target_fid(message)?) - Self::TARGET_ID_BYTE_SIZE;
+        (full_link_targets() && cut > 0).then(|| key[..key.len() - cut].to_vec())
+    }
+
+    fn find_in_set(
+        &self,
+        db: &RocksDB,
+        txn: &RocksDbTransactionBatch,
+        key: &[u8],
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<Option<Vec<u8>>, HubError> {
+        let ts_hash = get_from_db_or_txn(db, txn, key)?;
+        if ts_hash.is_some() {
+            return Ok(ts_hash);
+        }
+        let Some(slot) = Self::shared_slot(key, message) else {
+            return Ok(None);
+        };
+        let ts_hash = get_from_db_or_txn(db, txn, &slot)?;
+        if ts_hash.is_none() {
+            return Ok(None);
+        }
+        // The slot says nothing about which native target it holds; only the message does.
+        let stored = get_message_with_prefix(
+            db,
+            txn,
+            ctx.root_prefix(RootPrefix::User),
+            message.fid(),
+            self.postfix(),
+            &vec_to_u8_24(&ts_hash)?,
+        )?;
+        let same_target =
+            stored.is_some_and(|stored| Self::target_fid(&stored) == Self::target_fid(message));
+        Ok(ts_hash.filter(|_| same_target))
+    }
+
+    fn delete_from_set(
+        db: &RocksDB,
+        txn: &mut RocksDbTransactionBatch,
+        key: Vec<u8>,
+        message: &Message,
+    ) -> Result<(), HubError> {
+        if let Some(slot) = Self::shared_slot(&key, message) {
+            let data = message
+                .data
+                .as_ref()
+                .ok_or(HubError::invalid_parameter("invalid message data"))?;
+            let ts_hash = make_ts_hash(data.timestamp, &message.hash)?;
+            // The slot may belong to another native target, whose link must survive.
+            if get_from_db_or_txn(db, txn, &slot)?.is_some_and(|held| held == ts_hash) {
+                txn.delete(slot);
+            }
+        }
+        txn.delete(key);
+        Ok(())
+    }
 
     pub fn new(
         db: Arc<RocksDB>,
@@ -307,9 +398,7 @@ impl LinkStore {
         key.extend_from_slice(&type_bytes);
         match link_body.target {
             None => {}
-            Some(Target::TargetFid(fid)) => {
-                key.extend_from_slice(&make_fid_key(fid)[..Self::TARGET_ID_BYTE_SIZE])
-            }
+            Some(Target::TargetFid(fid)) => key.extend_from_slice(&Self::target_key(fid)),
         }
 
         Ok(key)
@@ -363,9 +452,7 @@ impl LinkStore {
         key.extend_from_slice(&type_bytes);
         match link_body.target {
             None => {}
-            Some(Target::TargetFid(fid)) => {
-                key.extend_from_slice(&make_fid_key(fid)[..Self::TARGET_ID_BYTE_SIZE])
-            }
+            Some(Target::TargetFid(fid)) => key.extend_from_slice(&Self::target_key(fid)),
         }
 
         Ok(key)
@@ -693,6 +780,50 @@ impl StoreDef for LinkStore {
                         _ => Err(HubError::invalid_parameter("link body not specified")),
                     })
             })
+    }
+
+    fn find_add(
+        &self,
+        db: &RocksDB,
+        txn: &RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<Option<Vec<u8>>, HubError> {
+        let key = StoreDef::make_add_key(self, message, ctx)?;
+        self.find_in_set(db, txn, &key, message, ctx)
+    }
+
+    fn find_remove(
+        &self,
+        db: &RocksDB,
+        txn: &RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<Option<Vec<u8>>, HubError> {
+        let key = StoreDef::make_remove_key(self, message, ctx)?;
+        self.find_in_set(db, txn, &key, message, ctx)
+    }
+
+    fn delete_add_key(
+        &self,
+        db: &RocksDB,
+        txn: &mut RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<(), HubError> {
+        let key = StoreDef::make_add_key(self, message, ctx)?;
+        Self::delete_from_set(db, txn, key, message)
+    }
+
+    fn delete_remove_key(
+        &self,
+        db: &RocksDB,
+        txn: &mut RocksDbTransactionBatch,
+        message: &Message,
+        ctx: StateContext,
+    ) -> Result<(), HubError> {
+        let key = StoreDef::make_remove_key(self, message, ctx)?;
+        Self::delete_from_set(db, txn, key, message)
     }
 
     #[inline]

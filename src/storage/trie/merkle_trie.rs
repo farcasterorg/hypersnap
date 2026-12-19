@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(TrieKey::fid_shard(100), 89);
         assert_eq!(TrieKey::fid_shard(42), 141);
         {
-            let _legacy = crate::native_registration::FidEncodingScope::enter(false);
+            let _legacy = crate::native_registration::FidEncodingScope::enter(false, false);
             assert_eq!(TrieKey::fid_shard(918648237462), 153);
         }
         // Native FIDs use their full width after activation; historical replay
