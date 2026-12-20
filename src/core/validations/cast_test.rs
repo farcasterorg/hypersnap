@@ -228,13 +228,19 @@ mod tests {
         );
         assert!(validate("a".repeat(5_000), true, EngineVersion::V20).is_ok());
 
-        // At and above the boundary: everyone, Pro or not, with the length bounds unchanged.
+        // At and above the boundary: everyone, Pro or not, with the length bounds and rejection errors unchanged.
         for version in [EngineVersion::V21, EngineVersion::latest()] {
             for is_pro_user in [false, true] {
                 assert!(validate("a".repeat(10_000), is_pro_user, version).is_ok());
                 assert!(validate("a".repeat(1_025), is_pro_user, version).is_ok());
-                assert!(validate("a".repeat(10_001), is_pro_user, version).is_err());
-                assert!(validate("a".repeat(1_024), is_pro_user, version).is_err());
+                assert_eq!(
+                    validate("a".repeat(10_001), is_pro_user, version),
+                    Err(ValidationError::TextTooLongFor10kCast)
+                );
+                assert_eq!(
+                    validate("a".repeat(1_024), is_pro_user, version),
+                    Err(ValidationError::TextTooShortFor10kCast)
+                );
             }
         }
     }
