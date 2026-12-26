@@ -31,13 +31,15 @@ jobs:
     runs-on: ${{ vars.RUNS_ON == 'true' && fromJSON(format('["runs-on={0}","runner=64cpu-linux-arm64"]', github.run_id)) || 'ubuntu-24.04-arm' }}
     steps:
       # Only the signature verifier remains an external path dependency
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: CassOnMars/eth-signature-verifier
           ref: ${{ env.ETH_SIGNATURE_VERIFIER_GIT_REF }}
           path: ./eth-signature-verifier
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           path: ./snapchain
       # rustup installs the toolchain rust-toolchain.toml pins
       - working-directory: ./snapchain
@@ -54,7 +56,6 @@ jobs:
     runs-on: ${{ vars.RUNS_ON == 'true' && fromJSON(format('["runs-on={0}","runner=64cpu-linux-arm64"]', github.run_id)) || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
-      actions: write # main deletes the incremental caches it supersedes
     strategy:
       fail-fast: false
       matrix:
@@ -64,24 +65,26 @@ jobs:
       SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'integration-1' }}
     steps:
       - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           repository: CassOnMars/eth-signature-verifier
           ref: ${{ env.ETH_SIGNATURE_VERIFIER_GIT_REF }}
           path: ./eth-signature-verifier
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           path: ./snapchain
 
       # mold links the test and node binaries several times faster than ld
-      - uses: rui314/setup-mold@v1
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
       # Compiled dependencies (and the cargo registry), pruned to the lockfile.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: snapchain
           shared-key: verify
@@ -92,7 +95,7 @@ jobs:
       # One entry per main commit; older ones are deleted below.
       - name: Restore incremental build
         id: incremental
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: snapchain/target/debug/incremental
           key: incremental-${{ runner.arch }}-${{ hashFiles('snapchain/rust-toolchain.toml', 'snapchain/Cargo.lock') }}-${{ github.sha }}
@@ -143,7 +146,7 @@ jobs:
           fi
 
       - if: matrix.suite == 'unit'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: yarn
@@ -161,16 +164,42 @@ jobs:
 
       - name: Save incremental build
         if: env.SAVE_CACHE == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: snapchain/target/debug/incremental
           key: ${{ steps.incremental.outputs.cache-primary-key }}
 
+  # Pull requests and build tools do not need permission to delete caches.
+  prune-incremental:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
       - name: Delete superseded incremental builds
-        if: env.SAVE_CACHE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          KEEP: ${{ steps.incremental.outputs.cache-primary-key }}
+        shell: bash
         run: |
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "incremental-${{ runner.arch }}-" --limit 100 --json key --jq '.[].key' |
-            grep -vx "$KEEP" | xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY"
+          set -euo pipefail
+          # Only prune if this commit has the newest cache for its architecture.
+          # Skip a missing save, overlapping main builds and ambiguous matches.
+          gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+            --key incremental- --limit 100 --sort created_at --order desc \
+            --json id,key,ref |
+            jq -r --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '
+              map(select(.ref == $ref and
+                (.key | test("^incremental-(ARM64|X64)-[a-f0-9]{64}-[a-f0-9]{40}$")))) as $all |
+              [$all[] | select(.key | endswith("-" + $sha))] as $saved |
+              select($saved | length == 1) |
+              ($saved[0].key | split("-")[1]) as $arch |
+              [$all[] | select(.key | startswith("incremental-" + $arch + "-"))] |
+              select(.[0].id == $saved[0].id) |
+              .[1:][] | .id | numbers
+            ' |
+            while IFS= read -r id; do
+              [[ "$id" =~ ^[0-9]+$ ]] || exit 1
+              gh cache delete --repo "$GITHUB_REPOSITORY" "$id"
+            done
